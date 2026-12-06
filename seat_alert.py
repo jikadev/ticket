@@ -9,6 +9,8 @@
     python3 seat_alert.py --min 1           # 1석만 늘어도 알림
     python3 seat_alert.py --interval 60     # 60초 간격
 
+상태 확인: 텔레그램에서 봇에 아무 메시지나 보내면 현재 감시 상태를 답장 (TG_CHAT_ID 본인만).
+
 알림 조건: 직전 확인 대비 잔여석이 --min(기본 2)석 이상 한꺼번에 늘 때
           (예: 0 -> 2, 1 -> 3, 2 -> 5). 1석씩 늘면(0 -> 1 -> 2) 알림 안 함.
 API가 등급별 잔여 수만 주므로 2석이 '연석'인지는 확인 못 함 -> 좌석배치는 직접 확인.
@@ -70,6 +72,63 @@ def notify(msg):
         return False
 
 
+def get_updates(offset, timeout):
+    """텔레그램 getUpdates (long polling). 실패하면 예외를 그대로 던짐."""
+    token = os.environ.get("TG_TOKEN")
+    q = urllib.parse.urlencode({"offset": offset, "timeout": timeout,
+                                "allowed_updates": '["message"]'})
+    url = f"https://api.telegram.org/bot{token}/getUpdates?{q}"
+    with urllib.request.urlopen(url, timeout=timeout + 10) as r:
+        return json.load(r).get("result", [])
+
+
+def skip_old_updates():
+    """시작 전에 쌓여 있던 메시지는 무시하고, 그 다음 update_id를 offset으로 돌려줌."""
+    try:
+        ups = get_updates(-1, 0)
+        return ups[-1]["update_id"] + 1 if ups else 0
+    except Exception:
+        return 0
+
+
+def fmt_duration(sec):
+    h, m = divmod(int(sec) // 60, 60)
+    return f"{h}시간 {m}분" if h else f"{m}분"
+
+
+def status_text(st):
+    lines = [f"✅ 감시 중 (실행 {fmt_duration(time.time() - st['started'])}째)"]
+    if st["last_check"]:
+        lines.append(f"마지막 확인: {st['last_check']} ({'성공' if not st['fails'] else '실패'})")
+    else:
+        lines.append("마지막 확인: 아직 없음")
+    if st["fails"]:
+        lines.append(f"⚠️ 확인 실패 {st['fails']}회 연속 (마지막 오류: {st['last_error']})")
+    if st["counts"]:
+        lines.append(" · ".join(f"{g} {c}" for g, c in st["counts"].items()))
+    lines.append(st["rule"])
+    return "\n".join(lines)
+
+
+def wait_and_reply(seconds, st):
+    """seconds 동안 기다리면서, 그 사이 본인 chat에서 온 메시지에 상태를 답장."""
+    chat = str(os.environ.get("TG_CHAT_ID"))
+    end = time.time() + seconds
+    while (left := end - time.time()) > 0:
+        try:
+            ups = get_updates(st["offset"], int(min(left, 25)))
+        except Exception as e:
+            print("텔레그램 수신 실패:", type(e).__name__, flush=True)
+            time.sleep(max(0, min(end - time.time(), 10)))
+            continue
+        for u in ups:
+            st["offset"] = u["update_id"] + 1
+            m = u.get("message") or {}
+            if str(m.get("chat", {}).get("id")) == chat:
+                print("상태 요청 받음 -> 답장", flush=True)
+                notify(status_text(st))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--interval", type=int, default=45, help="확인 간격(초), 기본 45, 최소 20")
@@ -92,12 +151,18 @@ def main():
     print(f"감시 시작: {PAGE_URL} (간격 {interval}초, 등급 {sorted(want) or '전체'}, "
           f"잔여 {need}석 이상 한꺼번에 증가 시 알림)", flush=True)
 
+    st = {"started": time.time(), "last_check": None, "fails": 0, "last_error": None,
+          "counts": {}, "offset": skip_old_updates(),
+          "rule": f"조건: {'·'.join(sorted(want)) or '전체'} 잔여 {need}석 이상 한꺼번에 증가 시 알림"
+                  f" / 간격 {interval}초"}
     prev, fails = {}, 0
     while True:
+        st["last_check"] = datetime.now().strftime("%H:%M:%S")
         try:
             now = fetch()
             fails = 0
-            print(datetime.now().strftime("%H:%M:%S"), now, flush=True)
+            st["counts"] = now
+            print(st["last_check"], now, flush=True)
             for grade, cnt in now.items():
                 if want and grade not in want:
                     continue
@@ -110,11 +175,13 @@ def main():
             prev = now
         except Exception as e:
             fails += 1
+            st["last_error"] = type(e).__name__
             print("확인 실패:", type(e).__name__, e, flush=True)
             if fails >= 5:
                 notify("NOL 감시가 연속 실패로 종료되었습니다 (차단 가능성).")
                 sys.exit("연속 5회 실패 - 종료")
-        time.sleep(interval + random.uniform(0, 10))
+        st["fails"] = fails
+        wait_and_reply(interval + random.uniform(0, 10), st)
 
 
 if __name__ == "__main__":
