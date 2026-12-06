@@ -7,7 +7,7 @@
     python3 seat_alert.py                   # R석·S석 잔여가 한 번에 2석 이상 늘면 알림 (기본)
     python3 seat_alert.py --grades R        # R석만
     python3 seat_alert.py --min 1           # 1석만 늘어도 알림
-    python3 seat_alert.py --interval 60     # 60초 간격
+    python3 seat_alert.py --interval 60 --max-interval 90   # 60~90초 사이 랜덤 간격
 
 상태 확인: 텔레그램에서 봇에 아무 메시지나 보내면 현재 감시 상태를 답장 (TG_CHAT_ID 본인만).
 
@@ -131,7 +131,8 @@ def wait_and_reply(seconds, st):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--interval", type=int, default=45, help="확인 간격(초), 기본 45, 최소 20")
+    ap.add_argument("--interval", type=int, default=45, help="최소 확인 간격(초), 기본 45, 최소 20")
+    ap.add_argument("--max-interval", type=int, default=80, help="최대 확인 간격(초), 기본 80")
     ap.add_argument("--grades", nargs="*", default=["R", "S"], help="감시할 등급 (기본: R S)")
     ap.add_argument("--min", type=int, default=2, help="한 번에 이만큼 이상 늘면 알림 (기본 2)")
     ap.add_argument("--test", action="store_true", help="텔레그램 테스트 메시지만 보내고 종료")
@@ -146,15 +147,17 @@ def main():
         return
 
     interval = max(args.interval, 20)  # 서버 부담 방지
+    max_interval = max(args.max_interval, interval)
+    gap = f"{interval}~{max_interval}초 랜덤"
     want = {g if g.endswith("석") else g + "석" for g in (args.grades or [])}
     need = max(args.min, 1)
-    print(f"감시 시작: {PAGE_URL} (간격 {interval}초, 등급 {sorted(want) or '전체'}, "
+    print(f"감시 시작: {PAGE_URL} (간격 {gap}, 등급 {sorted(want) or '전체'}, "
           f"잔여 {need}석 이상 한꺼번에 증가 시 알림)", flush=True)
 
     st = {"started": time.time(), "last_check": None, "fails": 0, "last_error": None,
           "counts": {}, "offset": skip_old_updates(),
           "rule": f"조건: {'·'.join(sorted(want)) or '전체'} 잔여 {need}석 이상 한꺼번에 증가 시 알림"
-                  f" / 간격 {interval}초"}
+                  f" / 간격 {gap}"}
     prev, fails = {}, 0
     while True:
         st["last_check"] = datetime.now().strftime("%H:%M:%S")
@@ -181,7 +184,7 @@ def main():
                 notify("NOL 감시가 연속 실패로 종료되었습니다 (차단 가능성).")
                 sys.exit("연속 5회 실패 - 종료")
         st["fails"] = fails
-        wait_and_reply(interval + random.uniform(0, 10), st)
+        wait_and_reply(random.uniform(interval, max_interval), st)
 
 
 if __name__ == "__main__":
