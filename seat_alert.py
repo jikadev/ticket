@@ -4,8 +4,8 @@
       (.env.example 참고. 이미 설정된 환경변수가 있으면 그 값이 우선)
 실행:
     python3 seat_alert.py --test            # 텔레그램 테스트 메시지만 전송
-    python3 seat_alert.py                   # R석·S석 잔여가 한 번에 2석 이상 늘면 알림 (기본)
-    python3 seat_alert.py --grades R        # R석만
+    python3 seat_alert.py                   # 전체 등급, 잔여가 한 번에 2석 이상 늘면 알림 (기본)
+    python3 seat_alert.py --grades R S      # R석, S석만
     python3 seat_alert.py --min 1           # 1석만 늘어도 알림
     python3 seat_alert.py --interval 60 --max-interval 90   # 60~90초 사이 랜덤 간격
 
@@ -133,7 +133,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--interval", type=int, default=45, help="최소 확인 간격(초), 기본 45, 최소 20")
     ap.add_argument("--max-interval", type=int, default=80, help="최대 확인 간격(초), 기본 80")
-    ap.add_argument("--grades", nargs="*", default=["R", "S"], help="감시할 등급 (기본: R S)")
+    ap.add_argument("--grades", nargs="*", default=[], help="감시할 등급 (예: R S), 생략 시 전체")
     ap.add_argument("--min", type=int, default=2, help="한 번에 이만큼 이상 늘면 알림 (기본 2)")
     ap.add_argument("--test", action="store_true", help="텔레그램 테스트 메시지만 보내고 종료")
     args = ap.parse_args()
