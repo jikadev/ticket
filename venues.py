@@ -1,5 +1,6 @@
 """Public venue listings and Lotte Concert Hall's per-session inventory."""
 import html
+import prices
 import json
 import re
 import urllib.parse
@@ -54,7 +55,8 @@ def sac(title, date):
         if days == {date[:10]} and len(times) == 1:
             when = date[:10] + ' ' + times[0]
             if matches(date, when):
-                results.append(dict(name='예술의전당', title=name, date=when, url=SAC + path))
+                results.append(dict(name='예술의전당', title=name, date=when, url=SAC + path,
+                                    offer=prices.sac(detail)))
         if len(seen) >= 3:
             break
     return results
@@ -92,11 +94,17 @@ def lotte(title, date):
         if days and not days[0] <= date[:10].replace('-', '.') <= days[-1]:
             continue
         checked += 1
-        for when, row in sessions(read(url)):
+        detail = read(url)
+        for when, row in sessions(detail):
             if matches(date, when):
                 choice = dict(name='롯데콘서트홀', title=result['Title'], url=url, date=when)
                 if row.get('Seats') or row.get('IsSoldOut'):
                     choice['time_id'] = row['TimeID']
+                if '"TicketPrice"' in detail:
+                    try:
+                        choice['offer'] = prices.lotte(detail)
+                    except ERRORS:
+                        pass  # Price metadata must not prevent a session match.
                 results.append(choice)
         if checked >= 3:
             break

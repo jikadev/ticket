@@ -44,7 +44,7 @@ class BotTests(unittest.TestCase):
         self.click(confirm)
         self.assertEqual(app.Bot(self.path, '42', 2, []).items, {})
 
-    @patch.object(app, 'details', return_value=('공연', {}))
+    @patch.object(app, 'details', return_value=('공연', {}, '가격 안내'))
     def test_manual(self, details):
         self.say('/등록', 5)
         self.send.assert_not_called()
@@ -59,7 +59,7 @@ class BotTests(unittest.TestCase):
         item = list(app.Bot(self.path, '42', 2, []).items.values())[-1]
         self.assertEqual((item['seq'], item['need']), ('003', 4))
 
-    @patch.object(app, 'details', return_value=('A', {'005': '금요일'}))
+    @patch.object(app, 'details', return_value=('A', {'005': '금요일'}, '가격 안내'))
     def test_auto(self, details):
         self.say('/등록')
         self.say(app.PAGE_URL)
@@ -83,7 +83,7 @@ class BotTests(unittest.TestCase):
         self.send.assert_called_once()
         self.assertIn('R', self.send.call_args.args[0])
 
-    @patch.object(app, 'details', return_value=('A', {'001': '수', '002': '목'}))
+    @patch.object(app, 'details', return_value=('A', {'001': '수', '002': '목'}, '가격 안내'))
     def test_session_buttons_and_update(self, details):
         for minimum in ('2', '5'):
             self.say('/등록')
@@ -97,7 +97,7 @@ class BotTests(unittest.TestCase):
 
     @patch.object(app, 'fetch', side_effect=[OSError(), {'R석': 2}])
     def test_failure_isolated(self, fetch):
-        with patch.object(app, 'details', return_value=('A', {'002': '목'})):
+        with patch.object(app, 'details', return_value=('A', {'002': '목'}, '가격 안내')):
             self.say('/등록')
             self.say(app.PAGE_URL)
             self.say('2')
@@ -106,6 +106,25 @@ class BotTests(unittest.TestCase):
             self.bot.check(key)
         self.send.assert_called_once()
         self.assertIn('002', self.send.call_args.args[0])
+
+
+    @patch.object(app, 'read', return_value='<h2>가격</h2><p>R석 50,000원</p><h2>할인정보</h2><p>학생 10%</p>')
+    def test_prices_before_session(self, read):
+        self.say('/등록')
+        self.say(app.PAGE_URL)
+        read.assert_called_once()
+        self.assertIn('학생 10%', self.send.call_args_list[-2].args[0])
+        self.assertEqual(self.bot.pending['step'], 'session')
+
+    @patch.object(app.venues, 'read', return_value='<span>가격</span><span>S석 10,000원</span>')
+    @patch.object(app, 'read', side_effect=OSError())
+    def test_price_fallback(self, read, venue_read):
+        self.say('/등록')
+        self.say(app.PAGE_URL)
+        self.say('https://www.sac.or.kr/site/main/show/show_view?SN=123')
+        self.assertIn('S석 10,000원', self.send.call_args.args[0])
+        self.say('001')
+        self.assertEqual(self.bot.pending['step'], 'minimum')
 
 
 class TransportTests(unittest.TestCase):
@@ -134,7 +153,7 @@ class TransportTests(unittest.TestCase):
                 key = next(iter(bot.items))
                 bot.check(key)
                 self.assertEqual(bot.stats[key]['fails'], 1)
-            self.assertEqual(app.details('12345678'), ('', {}))
+            self.assertEqual(app.details('12345678')[:2], ('', {}))
 
     def test_irrelevant_json(self):
         self.assertEqual(app.parse_page('{"field":"playSeq"}'), ('', {}))
@@ -160,3 +179,36 @@ class TransportTests(unittest.TestCase):
     def test_pending_registration(self):
         with patch.object(app, 'get_updates', return_value=[{'update_id': 14, 'message': {'date': int(app.time.time()), 'text': '/register'}}]):
             self.assertLessEqual(app.start_offset(), 14)
+
+
+class SingleSessionTests(unittest.TestCase):
+    raw = r'''<script>self.__next_f.push([1,"{\"goodsName\":\"KBS교향악단 제834회 정기연주회\",\"playStartDate\":\"2027-01-15\",\"playEndDate\":\"2027-01-15\",\"playTimeInfo\":\"2027년 1월 15일(금) 오후 7시 30분\"}"])</script>'''
+
+    @patch.object(app, 'notify')
+    @patch.object(app, 'read')
+    def test_single_sold_out(self, read, send):
+        read.side_effect = [self.raw, '{"remainSeat":[{"playSeq":"001","remainCnt":0,"seatGradeName":"R석"}]}']
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = app.Bot(Path(tmp) / 'watches.json', '42', 2, [])
+            bot.message('/등록')
+            bot.message(app.page('26015428'))
+            self.assertEqual(bot.pending['step'], 'minimum')
+            self.assertEqual(bot.pending['date'], '2027-01-15 19:30')
+            self.assertEqual(bot.pending['seq'], '001')
+            self.assertEqual(bot.pending['title'], 'KBS교향악단 제834회 정기연주회')
+
+    @patch.object(app, 'read')
+    def test_no_guessing(self, read):
+        for raw in (self.raw.replace('오후 7시', '오후 2시, 오후 7시'),
+                    self.raw.replace('2027-01-15', '2027-01-14', 1)):
+            read.return_value = raw
+            self.assertFalse(app.details('26015428')[1])
+        self.assertEqual(read.call_count, 2)
+
+    @patch.object(app, 'read')
+    def test_unconfirmed(self, read):
+        for other in ('{"remainSeat":[{"playSeq":"002"}]}', '{"remainSeat":[]}', OSError()):
+            read.side_effect = [self.raw, other]
+            title, shows, _ = app.details('26015428')
+            self.assertFalse(shows)
+            self.assertIn('KBS', title)

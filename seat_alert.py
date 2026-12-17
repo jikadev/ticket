@@ -18,6 +18,7 @@ API가 등급별 잔여 수만 주므로 2석이 '연석'인지는 확인 못 �
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import venues
+import prices
 import json
 import os
 import random
@@ -69,9 +70,13 @@ def read(url):
         return response.read().decode()
 
 
-def fetch(code, seq):
+def seat_rows(code, seq):
     url = f"{page('api')}/remaining-seats?goodsCode={code}&playSeq={seq}"
-    rows = json.loads(read(url))["remainSeat"]
+    return json.loads(read(url))["remainSeat"]
+
+
+def fetch(code, seq):
+    rows = seat_rows(code, seq)
     return {s["seatGradeName"]: int(s["remainCnt"]) for s in rows}
 
 
@@ -101,11 +106,49 @@ def parse_page(raw):
     return parser.title[:100], shows
 
 
+def product_field(raw, field):
+    match = re.search(r'"' + field + r'"\s*:\s*"([^"]*)"', raw)
+    return match[1] if match else ""
+
+
+def single_session(raw, code):
+    """Only infer a session for one advertised date and one unambiguous time."""
+    day = product_field(raw, "playStartDate")
+    if not day or day != product_field(raw, "playEndDate"):
+        return {}
+    info = product_field(raw, "playTimeInfo").strip()
+    match = re.fullmatch(
+        r'(?:(\d{4})년\s*(\d{1,2})월\s*(\d{1,2})일\s*(?:\([월화수목금토일]\))?\s*)?'
+        r'(오전|오후)?\s*(\d{1,2})(?:시(?:\s*(\d{1,2})분)?|:(\d{2}))', info)
+    if not match:
+        return {}
+    try:
+        date = datetime.strptime(day, "%Y-%m-%d")
+        if match[1] and tuple(map(int, match.group(1, 2, 3))) != (date.year, date.month, date.day):
+            return {}
+        hour = int(match[5])
+        if match[4]:
+            if not 1 <= hour <= 12:
+                return {}
+            hour = hour % 12 + (12 if match[4] == "오후" else 0)
+        when = date.replace(hour=hour, minute=int(match[6] or match[7] or 0))
+        rows = seat_rows(code, "001")
+        if rows and all(row["playSeq"] == "001" for row in rows):
+            return {"001": when.strftime("%Y-%m-%d %H:%M")}
+    except venues.ERRORS:
+        pass
+    return {}
+
+
 def details(code):
     try:
-        return parse_page(read(page(code)))
+        raw = read(page(code))
+        title, shows = parse_page(raw)
+        data = raw.replace('\\"', '"')
+        title = product_field(data, "goodsName")[:100] or title
+        return title, shows or single_session(data, code), prices.nol(raw)
     except (HTTPException, OSError, ValueError):
-        return "", {}
+        return "", {}, "놀티켓 페이지를 읽지 못해 좌석 가격과 할인을 확인할 수 없습니다."
 
 
 def telegram(method, **params):
@@ -309,12 +352,23 @@ class Bot:
             return self.suggest(p["key"], text[17:].strip(), text[:16])
         if p["step"] == "venue":
             return notify("위 버튼을 선택하거나 /취소 를 보내세요.")
+        parse_offer = prices.venue(text)
+        if parse_offer and p["step"] in ("url", "session", "minimum"):
+            try:
+                info = parse_offer(venues.read(text))
+            except venues.ERRORS:
+                info = "공연장 가격과 할인을 조회하지 못했습니다."
+            prompt = {"url": "놀티켓 주소", "session": "회차 번호", "minimum": "최소 증가 좌석 수"}
+            return notify(f"{info}\n\n계속하려면 {prompt[p['step']]}를 입력하세요.",
+                          [[{"text": "공연장 상세 보기", "url": text}]])
         if p["step"] == "url":
             match = re.fullmatch(r'https://nol\.yanolja\.com/ticket/products/([0-9]{8})/?(?:[?#].*)?', text)
             if not match:
                 return notify(f"공연 상세 페이지 주소를 다시 보내주세요.\n예시 {PAGE_URL}\n🔗 놀티켓 메인 {TICKET_HOME}")
             code = match[1]
-            title, shows = details(code)
+            title, shows, info = details(code)
+            notify(f"{title or 'NOL '+code}\n{info}\n\n예술의전당이나 롯데콘서트홀 상세 링크를 보내면 해당 예매처 가격도 확인할 수 있습니다.",
+                   [[{"text": "놀티켓 가격·할인 확인", "url": page(code)}]])
             p.update(code=code, title=title or f"NOL {code}", shows=shows, step="session")
             if len(shows) == 1:
                 return self.message(next(iter(shows)))
@@ -370,7 +424,10 @@ class Bot:
 
     def change_venue(self, key, venue):
         item = self.items[key].copy()
+        offer = ""
         if venue:
+            venue = venue.copy()
+            offer = venue.pop("offer", "")
             item["venue"] = venue
         else:
             item.pop("venue", None)
@@ -380,6 +437,8 @@ class Bot:
         st["due"] = 0
         self.pending = None
         notify(f"{label(item)} · {venue['name'] if venue else '놀티켓만'} 설정 완료. /관리")
+        if offer:
+            notify(f"{venue['title']}\n{offer}", [[{"text": "공연장 상세 보기", "url": venue["url"]}]])
 
     def check(self, key):
         item = self.items[key]

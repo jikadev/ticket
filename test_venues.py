@@ -60,13 +60,14 @@ class AlertTests(unittest.TestCase):
             self.send.reset_mock()
         self.assertEqual(self.bot.stats[self.key]['fails'], 0)
 
-    @patch.object(v, 'search', return_value=([VENUE], []))
-    @patch.object(app, 'details', return_value=(TITLE, {'001': DATE}))
+    @patch.object(v, 'search', return_value=([dict(VENUE, offer='S석 5만원')], []))
+    @patch.object(app, 'details', return_value=(TITLE, {'001': DATE}, '가격 안내'))
     def test_choice(self, details, search):
         for msg in ('/등록', app.PAGE_URL, '2'):
             self.bot.message(msg)
         buttons = self.send.call_args.args[1]
         self.bot.callback(buttons[0][0]['callback_data'])
+        self.assertIn('S석 5만원', self.send.call_args.args[0])
         self.assertEqual(app.Bot(self.path, '42', 2, []).items[self.key]['venue'], VENUE)
 
     @patch.object(app, 'fetch', return_value={'R석': 3})
