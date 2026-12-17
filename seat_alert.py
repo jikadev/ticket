@@ -9,7 +9,7 @@
     python3 seat_alert.py --min 1           # 1석만 늘어도 알림
     python3 seat_alert.py --interval 60 --max-interval 90   # 60~90초 사이 랜덤 간격
 
-텔레그램 /등록, /관리, /취소. --min은 첫 실행 시 기존 공연에 적용. --grades는 전체 공통.
+텔레그램 /등록, /관리, /취소. --min은 첫 실행 시 기존 공연에 적용. --grades는 등급 설정이 없는 기존 공연에 적용.
 
 알림 조건: 직전 확인 대비 잔여석이 공연별 설정 수량 이상 한꺼번에 늘 때
           (예: 0 -> 2, 1 -> 3, 2 -> 5). 1석씩 늘면(0 -> 1 -> 2) 알림 안 함.
@@ -111,7 +111,7 @@ def product_field(raw, field):
     return match[1] if match else ""
 
 
-def single_session(raw, code):
+def single_session(raw, code, catalog=None):
     """Only infer a session for one advertised date and one unambiguous time."""
     day = product_field(raw, "playStartDate")
     if not day or day != product_field(raw, "playEndDate"):
@@ -134,19 +134,24 @@ def single_session(raw, code):
         when = date.replace(hour=hour, minute=int(match[6] or match[7] or 0))
         rows = seat_rows(code, "001")
         if rows and all(row["playSeq"] == "001" for row in rows):
+            if catalog is not None:
+                catalog["rows"] = {"001": rows}
             return {"001": when.strftime("%Y-%m-%d %H:%M")}
     except venues.ERRORS:
         pass
     return {}
 
 
-def details(code):
+def details(code, catalog=None):
     try:
         raw = read(page(code))
         title, shows = parse_page(raw)
         data = raw.replace('\\"', '"')
         title = product_field(data, "goodsName")[:100] or title
-        return title, shows or single_session(data, code), prices.nol(raw)
+        info, amounts = prices.nol_info(raw)
+        if catalog is not None:
+            catalog["amounts"] = amounts
+        return title, shows or single_session(data, code, catalog), info
     except (HTTPException, OSError, ValueError):
         return "", {}, "놀티켓 페이지를 읽지 못해 좌석 가격과 할인을 확인할 수 없습니다."
 
@@ -169,7 +174,7 @@ def setup_menu():
     chat = os.environ["TG_CHAT_ID"]
     commands = [
         {"command": "register", "description": "등록 · 공연 빈자리 알림 추가"},
-        {"command": "manage", "description": "관리 · 등록 목록 확인 및 삭제"},
+        {"command": "manage", "description": "관리 · 등록 목록 확인, 수정 및 삭제"},
         {"command": "cancel", "description": "취소 · 진행 중인 입력 중단"},
         {"command": "start", "description": "도움말 · 사용법 보기"},
     ]
@@ -233,6 +238,50 @@ def label(item):
     return f"{item['title']} · {item['seq']}회차 {item['date']}".strip()
 
 
+def grade_id(name):
+    return re.sub(r"\s+", "", name).casefold().removesuffix("석")
+
+
+def grade_options(code, seq, catalog):
+    amounts = {grade_id(g): amount for g, amount in catalog.get("amounts", {}).items()}
+    options = {}
+    try:
+        rows = catalog.get("rows", {}).get(seq) or seat_rows(code, seq)
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("seatGradeName"), str):
+                continue
+            name = row["seatGradeName"].strip()
+            identity = grade_id(name)
+            if not identity or str(row.get("playSeq", seq)).zfill(3) != seq:
+                continue
+            amount = amounts.get(identity, "가격 확인 불가")
+            for field in ("seatGradePrice", "seatPrice", "price", "salesPrice"):
+                value = str(row.get(field, "")).replace(",", "")
+                if re.fullmatch("[0-9]{1,10}", value):
+                    amount = f"{int(value):,}원"
+                    break
+            options[identity] = (name, amount)
+    except venues.ERRORS:
+        options.clear()
+    return list(options.values())
+
+
+def seat_changes(state, counts, wanted, need):
+    # Consume the baseline flag only on a successful lookup for this seller.
+    if state.pop("silent", False):
+        return {}
+    previous = {grade_id(g): n for g, n in state["counts"].items()}
+    changes = {}
+    for grade, count in counts.items():
+        identity = grade_id(grade)
+        if wanted and identity not in wanted:
+            continue
+        before = previous.get(identity, 0)
+        if count - before >= need:
+            changes[grade] = (before, count)
+    return changes
+
+
 class Bot:
     def __init__(self, path, chat, need, grades):
         self.path, self.chat, self.grades = path, chat, grades
@@ -251,6 +300,10 @@ class Bot:
         tmp.replace(self.path)
         self.items = items
 
+    def conditions(self, item):
+        grades = "·".join(sorted(item.get("grades", self.grades))) or "전체 등급"
+        return f"{grades} 중 같은 등급에서 {item['need']}석 이상 증가 시 알림"
+
     def manage(self):
         if not self.items:
             return notify("등록된 공연이 없습니다. /등록")
@@ -258,16 +311,15 @@ class Bot:
             url = page(item['code'])
             st = self.stats.get(key, {})
             counts = " · ".join(f"{g} {n}석" for g, n in st.get('counts', {}).items())
-            grades = "·".join(sorted(self.grades)) or "전체 등급"
             rows = [[{"text": "놀티켓 예매", "url": url}, button("삭제", "delete:"+key)]]
-            rows.append([button("다른 예매처 검색", "search:"+key)])
+            rows.append([button("수정", "edit:"+key), button("다른 예매처 검색", "search:"+key)])
             extra = ""
             if "venue" in item:
                 v = item["venue"]
                 status = st.get("other", {}).get("status", "확인 대기") if "time_id" in v else "링크만 제공"
                 extra = f"\n{v['name']} · {v['title']} · {v['date']} · {status}"
                 rows.append([{"text": v["name"], "url": v["url"]}, button("연결 해제", "unlink:"+key)])
-            notify(f"🎭 {label(item)}\n{grades} 중 같은 등급에서 {item['need']}석 이상 증가 시 알림"
+            notify(f"🎭 {label(item)}\n{self.conditions(item)}"
                    f"\n{st.get('status', '확인 대기')} {counts}\n{url}{extra}", rows)
 
     def handle(self, update):
@@ -285,12 +337,19 @@ class Bot:
 
     def callback(self, data):
         action, _, key = data.partition(":")
-        if action == "select":
-            if self.pending and self.pending["step"] == "session":
-                token, _, seq = key.partition(":")
-                if token == self.pending["token"] and seq in self.pending["shows"]:
-                    return self.message(seq)
-            return notify("만료된 선택입니다. /등록")
+        if action in ("draft", "grade", "select"):
+            p = self.pending
+            token, _, value = key.partition(":")
+            step = {"draft": "edit", "grade": "grades", "select": "session"}[action]
+            if not p or p["step"] != step or token != p["token"] or not self.current(p):
+                return notify("만료된 선택입니다. /관리")
+            if action == "draft":
+                return self.edit_action(p, value)
+            if action == "grade":
+                return self.toggle_grade(p, value)
+            if value in p["shows"]:
+                return self.message(value)
+            return notify("만료된 선택입니다. /관리")
         if action == "pick":
             p = self.pending
             token, _, index = key.partition(":")
@@ -304,6 +363,11 @@ class Bot:
             return
         if key not in self.items:
             return notify("이미 삭제되었거나 변경된 항목입니다. /관리")
+        if action == "edit":
+            self.confirm = None
+            item = self.items[key]
+            self.pending = dict(item, key=key, original=item)
+            return self.edit_menu(self.pending)
         if action == "search":
             self.pending = {"step": "lookup", "key": key}
             return notify(f"{label(self.items[key])}\n날짜, 시간, 공연명을 입력하세요.\n예시 2026-12-20 17:00 크리스마스 지브리 탱고")
@@ -318,6 +382,8 @@ class Bot:
         if action == "yes":
             self.save({k: v for k, v in self.items.items() if k != key})
             self.stats.pop(key, None)
+            if self.pending and self.pending.get("key") == key:
+                self.pending = None
             self.confirm = None
             return notify("삭제했습니다. /관리")
         self.confirm = None
@@ -325,17 +391,21 @@ class Bot:
 
     def message(self, text):
         if text in ("/등록", "/register"):
-            self.pending = {"step": "url", "token": uuid.uuid4().hex}
+            self.confirm = None
+            self.pending = {"step": "url"}
             return notify(f"놀티켓에서 공연을 찾은 뒤 상세 페이지 주소를 보내주세요.\n"
                           f"🔗 놀티켓 메인 {TICKET_HOME}\n\n중단하려면 /취소")
         if text in ("/취소", "/cancel", "/관리", "/manage", "/start"):
             self.pending = self.confirm = None
             if text in ("/관리", "/manage"):
                 return self.manage()
-            return notify("/등록 · 공연 추가\n/관리 · 목록 및 삭제\n/취소 · 입력 중단")
+            return notify("/등록 · 공연 추가\n/관리 · 목록, 수정 및 삭제\n/취소 · 입력 중단")
         p = self.pending
         if not p:
             return self.manage()
+        if not self.current(p):
+            self.pending = None
+            return notify("만료된 요청입니다. /관리")
         if p["step"] == "lookup":
             try:
                 datetime.strptime(text[:16], "%Y-%m-%d %H:%M")
@@ -350,15 +420,15 @@ class Bot:
             if date and not venues.matches(date, text[:16]):
                 return notify(f"등록된 일시({date})와 일치하는 회차를 입력하세요.")
             return self.suggest(p["key"], text[17:].strip(), text[:16])
-        if p["step"] == "venue":
+        if p["step"] in ("venue", "edit"):
             return notify("위 버튼을 선택하거나 /취소 를 보내세요.")
         parse_offer = prices.venue(text)
-        if parse_offer and p["step"] in ("url", "session", "minimum"):
+        if parse_offer and p["step"] in ("url", "session", "grades", "minimum"):
             try:
                 info = parse_offer(venues.read(text))
             except venues.ERRORS:
                 info = "공연장 가격과 할인을 조회하지 못했습니다."
-            prompt = {"url": "놀티켓 주소", "session": "회차 번호", "minimum": "최소 증가 좌석 수"}
+            prompt = {"url": "놀티켓 주소", "session": "회차 번호", "grades": "등급 선택", "minimum": "최소 증가 좌석 수"}
             return notify(f"{info}\n\n계속하려면 {prompt[p['step']]}를 입력하세요.",
                           [[{"text": "공연장 상세 보기", "url": text}]])
         if p["step"] == "url":
@@ -366,36 +436,162 @@ class Bot:
             if not match:
                 return notify(f"공연 상세 페이지 주소를 다시 보내주세요.\n예시 {PAGE_URL}\n🔗 놀티켓 메인 {TICKET_HOME}")
             code = match[1]
-            title, shows, info = details(code)
+            p["catalog"] = {}
+            title, shows, info = details(code, p["catalog"])
             notify(f"{title or 'NOL '+code}\n{info}\n\n예술의전당이나 롯데콘서트홀 상세 링크를 보내면 해당 예매처 가격도 확인할 수 있습니다.",
                    [[{"text": "놀티켓 가격·할인 확인", "url": page(code)}]])
-            p.update(code=code, title=title or f"NOL {code}", shows=shows, step="session")
-            if len(shows) == 1:
-                return self.message(next(iter(shows)))
-            if not shows:
-                return notify("회차를 조회하지 못했습니다. 예매처 회차 번호(playSeq)를 입력하세요. 예시 001")
-            options = list(sorted(shows.items()))
-            for i in range(0, len(options), 40):
-                notify("회차를 선택하세요.", [[button(f"{s} · {d}", f"select:{p['token']}:{s}")]
-                                      for s, d in options[i:i+40]])
-            return
+            p.update(code=code, title=title or f"NOL {code}", shows=shows)
+            return self.sessions(p)
         if p["step"] == "session":
             seq = text.zfill(3)
             if not re.fullmatch('[0-9]{1,3}', text) or int(text) == 0 or (p["shows"] and seq not in p["shows"]):
                 return notify("유효한 회차 번호를 입력하세요.")
-            p.update(seq=seq, date=p["shows"].get(seq, ""), step="minimum")
-            return notify(f"{label(p)}\n같은 등급에서 한 번에 몇 석 이상 늘면 알려드릴까요?")
+            if "key" in p and self.find_session(p["code"], seq, p["key"]):
+                return notify("이미 등록된 회차입니다. 다른 회차를 선택하세요.")
+            if seq == p.get("seq"):
+                return self.edit_menu(p)
+            date = p["shows"].get(seq, "")
+            if "key" in p:
+                original = p["original"]
+                if seq == original["seq"]:
+                    date = original["date"]
+                p["title"] = p.get("new_title") or original["title"]
+            p.update(seq=seq, date=date)
+            return self.choose_grades(p)
+        if p["step"] == "grades":
+            if p["options"]:
+                return notify("위 등급 버튼을 선택하고 완료를 누르세요.")
+            if text == "전체":
+                return self.finish_grades(p, [])
+            names = [g.strip() for g in text.split(",")]
+            if len(names) > 40 or any(not grade_id(g) or len(g) > 60 or g.isdecimal()
+                                      or g.startswith("/") or g == "전체" for g in names):
+                return notify("등급명을 쉼표로 구분해 입력하세요. 예시 R석, S석")
+            return self.finish_grades(p, list(dict.fromkeys(names)))
         if not re.fullmatch('[0-9]{1,6}', text) or int(text) == 0:
             return notify("1 이상의 정수를 입력하세요. 예시 2")
-        item = {field: p[field] for field in ("code", "title", "seq", "date")}
-        item["need"] = int(text)
-        key = next((k for k, v in self.items.items() if
-                    (v["code"], v["seq"]) == (p["code"], p["seq"])), uuid.uuid4().hex)
-        if key in self.items and "venue" in self.items[key]:
-            item["venue"] = self.items[key]["venue"]
+        p["need"] = int(text)
+        if "key" in p:
+            return self.edit_menu(p)
+        return self.commit(p)
+
+    def current(self, p):
+        return "original" not in p or self.items.get(p["key"]) is p["original"]
+
+    def find_session(self, code, seq, exclude=None):
+        return next((k for k, item in self.items.items() if k != exclude and
+                     (item["code"], item["seq"]) == (code, seq)), None)
+
+    def sessions(self, p):
+        p.update(step="session", token=uuid.uuid4().hex)
+        options = sorted(p["shows"].items())
+        if len(options) == 1 and "key" not in p:
+            return self.message(options[0][0])
+        if not options:
+            return notify("회차를 조회하지 못했습니다. 예매처 회차 번호(playSeq)를 입력하세요. 예시 001")
+        for i in range(0, len(options), 40):
+            notify("회차를 선택하세요.", [[button(f"{s} · {d}", f"select:{p['token']}:{s}")]
+                                    for s, d in options[i:i+40]])
+
+    def edit_menu(self, p):
+        p.update(step="edit", token=uuid.uuid4().hex)
+        prefix = "draft:" + p["token"] + ":"
+        note = ""
+        if p["seq"] != p["original"]["seq"]:
+            note = "\n저장하면 기존 예매처 연결을 해제하고 새 회차를 검색합니다."
+        notify(f"✏️ {label(p)}\n{self.conditions(p)}{note}\n저장 전까지 기존 설정으로 감시합니다.",
+               [[button("등급 변경", prefix+"grades"), button("최소 증가석 변경", prefix+"minimum")],
+                [button("회차 변경", prefix+"session")],
+                [button("저장", prefix+"save"), button("취소", prefix+"cancel")]])
+
+    def edit_action(self, p, action):
+        if action == "cancel":
+            self.pending = None
+            return notify("수정을 취소했습니다. /관리")
+        if action == "save":
+            return self.commit(p)
+        if action == "minimum":
+            return self.minimum(p)
+        if action in ("session", "grades"):
+            p["catalog"] = {}
+            title, shows, _ = details(p["code"], p["catalog"])
+            if action == "session":
+                p.update(new_title=title, shows=shows)
+                return self.sessions(p)
+            return self.choose_grades(p)
+        notify("만료된 선택입니다. /관리")
+
+    def choose_grades(self, p):
+        options = grade_options(p["code"], p["seq"], p["catalog"])
+        selected = {grade_id(g) for g in p.get("grades", self.grades)} if "key" in p else set()
+        p.update(step="grades", options=options, all_grades=p.get("grades") == [],
+                 selected={i for i, (g, _) in enumerate(options) if grade_id(g) in selected})
+        self.grade_keyboard(p)
+
+    def grade_keyboard(self, p):
+        p["token"] = uuid.uuid4().hex
+        prefix = "grade:" + p["token"] + ":"
+        rows = []
+        for i, (name, amount) in enumerate(p["options"]):
+            mark = "✅ " if i in p["selected"] else ""
+            rows.append([button(f"{mark}{name} · {amount}", prefix+str(i))])
+        prompt = "감시할 등급을 하나 이상 선택한 뒤 완료를 누르세요. 다시 누르면 선택이 해제됩니다."
+        if not rows:
+            prompt = "등급을 조회하지 못했습니다. 등급명을 직접 입력하거나(예시 R석, S석) 전체를 선택한 뒤 완료를 누르세요."
+        rows.append([button(("✅ " if p["all_grades"] else "")+"전체", prefix+"all"),
+                     button("완료", prefix+"done")])
+        for i in range(0, len(rows), 40):
+            notify(f"{label(p)}\n{prompt}", rows[i:i+40])
+
+    def toggle_grade(self, p, value):
+        if value == "done":
+            if p["all_grades"] or p["selected"]:
+                return self.finish_grades(p, [p["options"][i][0] for i in sorted(p["selected"])])
+        elif value == "all":
+            p["selected"].clear()
+            p["all_grades"] = True
+        elif re.fullmatch("[0-9]{1,6}", value) and int(value) < len(p["options"]):
+            p["all_grades"] = False
+            p["selected"].symmetric_difference_update({int(value)})
+        else:
+            return notify("만료된 선택입니다. /관리")
+        self.grade_keyboard(p)
+
+    def finish_grades(self, p, grades):
+        p["grades"] = grades
+        if "key" in p:
+            return self.edit_menu(p)
+        self.minimum(p)
+
+    def minimum(self, p):
+        p["step"] = "minimum"
+        notify(f"{label(p)}\n같은 등급에서 한 번에 몇 석 이상 늘면 알려드릴까요?")
+
+    def commit(self, p):
+        duplicate = self.find_session(p["code"], p["seq"], p.get("key"))
+        if "key" in p and duplicate:
+            return notify("이미 등록된 회차입니다. 다른 회차를 선택하세요. /관리")
+        key = p.get("key") or duplicate or uuid.uuid4().hex
+        old = self.items.get(key, {})
+        changed = bool(old and old["seq"] != p["seq"])
+        item = old.copy()
+        for field in ("code", "title", "seq", "date", "need", "grades"):
+            if field in p:
+                item[field] = p[field]
+        if changed:
+            item.pop("venue", None)
+        elif old:
+            if not item["date"] or known_date(old).startswith(item["date"] + " "):
+                item["date"] = old["date"]
+            if item["title"].startswith("NOL "):
+                item["title"] = old["title"]
         self.save({**self.items, key: item})
         self.pending = None
-        done = f"✅ {label(item)} · {item['need']}석 이상 증가 알림 설정 완료. /관리"
+        done = f"✅ {label(item)} · {self.conditions(item)} 설정 완료. /관리"
+        if changed:
+            self.stats[key] = {"fails": 0, "counts": {}, "silent": True, "rematch": True}
+        elif "key" in p:
+            return notify(done)
         date = known_date(item)
         if not item["title"].startswith("NOL ") and date:
             notify(done)
@@ -424,6 +620,7 @@ class Bot:
 
     def change_venue(self, key, venue):
         item = self.items[key].copy()
+        previous = item.get("venue")
         offer = ""
         if venue:
             venue = venue.copy()
@@ -433,7 +630,10 @@ class Bot:
             item.pop("venue", None)
         self.save({**self.items, key: item})
         st = self.stats.get(key, {})
-        st.pop("other", None)
+        if previous != venue:
+            st.pop("other", None)
+        if venue and "time_id" in venue and st.pop("rematch", False):
+            st["other"] = {"fails": 0, "counts": {}, "silent": True}
         st["due"] = 0
         self.pending = None
         notify(f"{label(item)} · {venue['name'] if venue else '놀티켓만'} 설정 완료. /관리")
@@ -450,7 +650,8 @@ class Bot:
             other = st.setdefault("other", {"fails": 0, "counts": {}})
             sources.append((venue["name"], venue["url"], other, lambda: venues.counts(venue)))
 
-        lines, links = [], []
+        wanted = {grade_id(g) for g in item.get("grades", self.grades)}
+        lines, links, deltas = [], [], []
         with ThreadPoolExecutor(max_workers=len(sources)) as pool:
             tasks = [(name, url, state, pool.submit(load)) for name, url, state, load in sources]
             for name, url, state, task in tasks:
@@ -463,15 +664,12 @@ class Bot:
                     if state["errors"] == 5:
                         notify(f"{label(item)} · {name} 연속 조회 실패. 회차를 확인하세요. /관리")
                     continue
-                changes = []
-                for grade, count in counts.items():
-                    if self.grades and grade not in self.grades:
-                        continue
-                    before = state["counts"].get(grade, 0)
-                    if count - before >= item["need"]:
-                        changes.append(f"{grade} {before} → {count}석 (+{count-before})")
+                changes = seat_changes(state, counts, wanted, item["need"])
                 if changes:
-                    lines.append(name + " · " + ", ".join(changes))
+                    deltas.append({grade_id(g): pair for g, pair in changes.items()})
+                    lines.append(name + " · " + ", ".join(
+                        f"{g} {before} → {count}석 (+{count-before})"
+                        for g, (before, count) in changes.items()))
                     links.append([{"text": name + " 예매", "url": url}])
                 state.update(counts=counts, errors=0, status=f"{stamp} 확인")
         st["fails"] = min(state.get("errors", 0) for _, _, state, _ in sources)
@@ -480,7 +678,7 @@ class Bot:
                 lines.append(venue["name"] + " · 링크만 제공 (잔여석 미확인)")
                 links.append([{"text": venue["name"] + " 링크 · 잔여석 미확인", "url": venue["url"]}])
             if len(links) > 1 and venue and "time_id" in venue:
-                if lines[0].partition(" · ")[2] == lines[1].partition(" · ")[2]:
+                if deltas[0] == deltas[1]:
                     lines = ["놀티켓 / " + venue["name"] + " · " + lines[0].partition(" · ")[2]]
                 lines.append("같은 좌석이 여러 예매처에 표시될 수 있습니다.")
             notify("\n".join([label(item), *lines, "연석 여부는 좌석배치에서 확인하세요."]), links)
@@ -490,7 +688,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--interval", type=int, default=45, help="최소 확인 간격(초), 기본 45, 최소 20")
     ap.add_argument("--max-interval", type=int, default=80, help="최대 확인 간격(초), 기본 80")
-    ap.add_argument("--grades", nargs="*", default=[], help="감시할 등급 (예: R S), 생략 시 전체")
+    ap.add_argument("--grades", nargs="*", default=[], help="등급 미설정 공연의 기본 등급 (예: R S), 생략 시 전체")
     ap.add_argument("--min", type=int, default=2, help="첫 실행 시 기존 공연의 최소 증가 수 (기본 2)")
     ap.add_argument("--test", action="store_true", help="텔레그램 테스트 메시지만 보내고 종료")
     args = ap.parse_args()

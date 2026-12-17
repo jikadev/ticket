@@ -19,6 +19,28 @@ class BotTests(unittest.TestCase):
         ack.start()
         self.addCleanup(ack.stop)
 
+        inventory = patch.object(app, 'seat_rows', return_value=[
+            dict(seatGradeName=name, remainCnt=0) for name in ('R석', 'S석', 'A석')])
+        self.inventory = inventory.start()
+        self.addCleanup(inventory.stop)
+        search = patch.object(app.venues, 'search', return_value=([], []))
+        self.search = search.start()
+        self.addCleanup(search.stop)
+
+    def data(self, label):
+        for row in self.send.call_args.args[1]:
+            for button in row:
+                if label in button['text']:
+                    return button['callback_data']
+        self.fail(f'{label} 버튼 없음')
+
+    def press(self, label):
+        self.click(self.data(label))
+
+    def all_grades(self):
+        self.press('전체')
+        self.press('완료')
+
     def say(self, text, chat=42):
         self.bot.handle({'message': {'chat': {'id': chat}, 'text': text}})
 
@@ -53,6 +75,7 @@ class BotTests(unittest.TestCase):
         details.assert_not_called()
         self.say('https://nol.yanolja.com/ticket/products/12345678?from=share')
         self.say('3')
+        self.all_grades()
         self.say('0')
         self.assertEqual(len(self.bot.items), 1)
         self.say('4')
@@ -63,6 +86,7 @@ class BotTests(unittest.TestCase):
     def test_auto(self, details):
         self.say('/등록')
         self.say(app.PAGE_URL)
+        self.all_grades()
         self.say('2')
         self.assertEqual(list(self.bot.items.values())[-1]['seq'], '005')
 
@@ -90,6 +114,7 @@ class BotTests(unittest.TestCase):
             self.say(app.PAGE_URL)
             select = self.send.call_args.args[1][1][0]['callback_data']
             self.click(select)
+            self.all_grades()
             self.say(minimum)
         self.assertEqual(len(self.bot.items), 2)
         item = list(self.bot.items.values())[-1]
@@ -100,6 +125,7 @@ class BotTests(unittest.TestCase):
         with patch.object(app, 'details', return_value=('A', {'002': '목'}, '가격 안내')):
             self.say('/등록')
             self.say(app.PAGE_URL)
+            self.all_grades()
             self.say('2')
         self.send.reset_mock()
         for key in self.bot.items:
@@ -124,7 +150,207 @@ class BotTests(unittest.TestCase):
         self.say('https://www.sac.or.kr/site/main/show/show_view?SN=123')
         self.assertIn('S석 10,000원', self.send.call_args.args[0])
         self.say('001')
+        self.all_grades()
         self.assertEqual(self.bot.pending['step'], 'minimum')
+
+
+    @patch.object(app, 'read', return_value=(
+        '<h2>가격</h2><dt>R석</dt><dd>55,000원</dd><p>S석 무료</p><p>B석 10,000원</p>'
+        '<h2>할인정보</h2><p>A석 1,000원 할인</p>'
+        '<script>{"playSeq":"002","playDate":"20270115"}</script>'))
+    def test_grade_buttons_and_persistence(self, read):
+        long_grade = '시야제한:' + '객석' * 15
+        self.inventory.return_value.append(dict(seatGradeName=long_grade, remainCnt=1))
+        self.say('/등록')
+        self.say(app.PAGE_URL)
+        rows = self.send.call_args.args[1]
+        self.assertNotIn('B석', str(rows))
+        self.assertNotIn('1,000원', str(rows))
+        self.assertIn('무료', str(rows))
+        for row in rows:
+            for b in row:
+                self.assertLessEqual(len(b['callback_data'].encode()), 64)
+                self.assertTrue(b['callback_data'].isascii())
+        old = self.data('55,000원')
+        self.press('S석')
+        self.press('S석')
+        self.press(long_grade)
+        self.press('R석')
+        self.press('완료')
+        self.click(old)
+        self.say('2')
+        item = list(app.Bot(self.path, '42', 2, []).items.values())[-1]
+        self.assertCountEqual(item['grades'], ['R석', long_grade])
+        self.search.assert_not_called()
+
+    @patch.object(app, 'details', return_value=('공연', {'002': '금'}, '가격 안내'))
+    def test_manual_grades_and_expired_keyboard(self, details):
+        self.inventory.side_effect = OSError()
+        self.say('/등록')
+        self.say(app.PAGE_URL)
+        done = self.data('완료')
+        self.say('R석, S석')
+        self.say('3')
+        key = list(self.bot.items)[-1]
+        self.assertCountEqual(self.bot.items[key]['grades'], ['R석', 'S석'])
+        self.say('/등록')
+        self.say(app.PAGE_URL)
+        self.click(done)
+        self.assertIn('만료', self.send.call_args.args[0])
+        self.say('/등록')
+        self.say(app.PAGE_URL)
+        self.all_grades()
+        self.say('1')
+        self.assertEqual(self.bot.items[key]['grades'], [])
+
+    @patch.object(app.venues, 'counts', side_effect=[
+        {'R석': 1, 'S석': 6}, {'R석': 2, 'S석': 9}, {'R석': 4, 'S석': 12}])
+    @patch.object(app, 'fetch', side_effect=[
+        {' r 석': 1, 'S': 5}, {'R': 2, 'S': 9}, {'R': 4, 'S': 14}])
+    def test_legacy_and_normalized_independent_deltas(self, fetch, counts):
+        key = next(iter(self.bot.items))
+        self.bot.grades = {'R석'}
+        self.bot.items[key]['venue'] = dict(name='롯데', url='url', time_id=1)
+        self.bot.check(key)
+        self.bot.items[key]['grades'] = ['r']
+        self.bot.grades = {'S석'}
+        self.bot.check(key)
+        self.send.assert_not_called()
+        self.bot.check(key)
+        self.send.assert_called_once()
+        text, links = self.send.call_args.args
+        self.assertEqual(len(links), 2)
+        self.assertNotIn('S', text)
+        self.assertEqual(text.count('2 → 4'), 1)
+
+    @patch.object(app, 'details', return_value=('공연', {}, '가격 안내'))
+    @patch.object(app, 'fetch', return_value={'R석': 3, 'S석': 5})
+    def test_edit_draft_cancel_save_no_realert(self, fetch, details):
+        key = next(iter(self.bot.items))
+        self.bot.grades = {'R석'}
+        self.bot.items[key]['venue'] = dict(name='예당', title='공연', date='금', url='url')
+        self.bot.check(key)
+        self.assertNotIn('S석', self.send.call_args.args[0])
+        self.say('/관리')
+        self.assertIn('R석', self.send.call_args.args[0])
+        self.press('수정')
+        self.press('최소')
+        self.say('0')
+        self.say('1')
+        old_save = self.data('저장')
+        self.assertEqual(self.bot.items[key]['need'], 2)
+        fetch.return_value = {'R석': 4, 'S석': 5}
+        calls = self.send.call_count
+        self.bot.check(key)
+        self.assertEqual(self.send.call_count, calls)
+        self.press('취소')
+        self.say('/관리')
+        self.press('수정')
+        self.click(old_save)
+        self.assertIn('만료', self.send.call_args.args[0])
+        self.say('/관리')
+        self.press('수정')
+        self.press('등급')
+        self.all_grades()
+        self.press('최소')
+        self.say('3')
+        self.press('저장')
+        item = app.Bot(self.path, '42', 2, {'R석'}).items[key]
+        self.assertEqual((item['need'], item['grades'], item['venue']['name']), (3, [], '예당'))
+        self.send.reset_mock()
+        self.bot.check(key)
+        self.send.assert_not_called()
+        fetch.return_value = {'R석': 3, 'S석': 8}
+        self.bot.check(key)
+        self.assertIn('S석', self.send.call_args.args[0])
+
+    @patch.object(app, 'details', return_value=('', {'001': '2027-01-15'}, '가격'))
+    def test_reregister_preserves_time_and_link_and_shows_explicit_all(self, details):
+        key = next(iter(self.bot.items))
+        self.bot.grades = {'R석'}
+        venue = dict(name='예당', title='공연', date='2027-01-15 19:30', url='url')
+        self.bot.items[key].update(venue=venue, title='공연', date=venue['date'])
+        self.say('/등록')
+        self.say(app.PAGE_URL)
+        self.all_grades()
+        self.say('3')
+        self.assertEqual(self.bot.items[key]['venue'], venue)
+        self.search.assert_called_once_with('공연', venue['date'])
+        self.say('/관리')
+        self.press('수정')
+        self.press('등급')
+        self.assertIn('✅ 전체', str(self.send.call_args.args[1]))
+
+    def test_minimum_only_keeps_legacy_default_and_rejects_stale_save(self):
+        key = next(iter(self.bot.items))
+        self.bot.grades = {'R석'}
+        self.say('/관리')
+        self.press('수정')
+        self.press('최소')
+        self.say('4')
+        self.press('저장')
+        saved = app.Bot(self.path, '42', 2, {'S석'}).items[key]
+        self.assertNotIn('grades', saved)
+        self.assertEqual(saved['need'], 4)
+        self.say('/관리')
+        self.press('수정')
+        save = self.data('저장')
+        self.click('delete:' + key)
+        self.press('삭제 확인')
+        self.click(save)
+        self.assertEqual(self.bot.items, {})
+
+    @patch.object(app, 'details', return_value=('공연', {'001': '금'}, '가격'))
+    def test_grade_keyboard_validation(self, details):
+        self.inventory.return_value[0]['seatGradePrice'] = 45000
+        self.inventory.return_value.append(dict(remainCnt=1))
+        self.say('/등록')
+        self.say(app.PAGE_URL)
+        self.press('완료')
+        self.assertEqual(self.bot.pending['step'], 'grades')
+        old_done = self.data('완료')
+        self.press('45,000원')
+        done = self.data('완료')
+        self.click(old_done)
+        self.assertIn('만료', self.send.call_args.args[0])
+        self.click(done.rsplit(':', 1)[0] + ':999')
+        self.click(done)
+        self.say('3')
+        self.assertEqual(next(iter(self.bot.items.values()))['grades'], ['R석'])
+
+    @patch.object(app, 'details', return_value=('새 제목', {
+        '001': '2027-01-01', '002': '2027-01-02', '003': '2027-01-03 1930'}, '가격'))
+    @patch.object(app, 'fetch', side_effect=[OSError(), {'R석': 7}, {'R석': 9}])
+    @patch.object(app.venues, 'counts', side_effect=[{'R석': 6}, {'R석': 6}, {'R석': 8}])
+    def test_change_session_duplicate_rematch_and_baseline(self, counts, fetch, details):
+        venue = dict(name='롯데', title='공연', url='url', date='2027-01-03 19:30', time_id=1)
+        self.search.return_value = ([venue], [])
+        key = next(iter(self.bot.items))
+        item = self.bot.items[key]
+        item['venue'] = dict(name='예당', title='공연', date='금', url='url')
+        self.bot.items['second'] = dict(item, seq='002')
+        self.click('edit:' + key)
+        self.press('회차')
+        self.press('002')
+        self.assertIn('이미', self.send.call_args.args[0])
+        self.say('003')
+        self.all_grades()
+        self.assertIn('venue', self.bot.items[key])
+        self.assertEqual(self.bot.items[key]['seq'], '001')
+        self.search.assert_not_called()
+        self.press('저장')
+        self.assertNotIn('venue', self.bot.items[key])
+        self.assertEqual(self.bot.items[key]['seq'], '003')
+        self.search.assert_called_once_with('새 제목', '2027-01-03 19:30')
+        self.press('롯데')
+        self.assertEqual(self.bot.items[key]['venue'], venue)
+        self.send.reset_mock()
+        self.bot.check(key)
+        self.bot.check(key)
+        self.send.assert_not_called()
+        self.bot.check(key)
+        self.assertIn('7 → 9', self.send.call_args.args[0])
+        self.assertIn('6 → 8', self.send.call_args.args[0])
 
 
 class TransportTests(unittest.TestCase):
@@ -192,7 +418,9 @@ class SingleSessionTests(unittest.TestCase):
             bot = app.Bot(Path(tmp) / 'watches.json', '42', 2, [])
             bot.message('/등록')
             bot.message(app.page('26015428'))
-            self.assertEqual(bot.pending['step'], 'minimum')
+            self.assertEqual(bot.pending['step'], 'grades')
+            self.assertIn('R석', send.call_args.args[1][0][0]['text'])
+            self.assertEqual(read.call_count, 2)
             self.assertEqual(bot.pending['date'], '2027-01-15 19:30')
             self.assertEqual(bot.pending['seq'], '001')
             self.assertEqual(bot.pending['title'], 'KBS교향악단 제834회 정기연주회')

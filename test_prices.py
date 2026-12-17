@@ -13,6 +13,12 @@ class Prices(unittest.TestCase):
         self.assertNotIn('수수료', result)
         self.assertNotIn('적립', result)
 
+    def test_keep_multiple_published_prices_for_same_grade(self):
+        text, amounts = prices.nol_info('<h2>가격</h2><p>R석 70,000원</p><p>R석 80,000원</p>')
+        for amount in ('70,000원', '80,000원'):
+            self.assertIn(amount, text)
+            self.assertIn(amount, amounts['R석'])
+
     def test_lotte(self):
         data = dict(PerformanceID=1, TicketPrice='S석 5만원', Details=[dict(Name='할인안내', Value='<p>청소년 20%</p>')])
         result = prices.lotte('data: '+json.dumps(data))

@@ -60,15 +60,24 @@ class AlertTests(unittest.TestCase):
             self.send.reset_mock()
         self.assertEqual(self.bot.stats[self.key]['fails'], 0)
 
+    @patch.object(v, 'counts', return_value={'R석': 5})
+    @patch.object(app, 'fetch', return_value={'R석': 4})
     @patch.object(v, 'search', return_value=([dict(VENUE, offer='S석 5만원')], []))
     @patch.object(app, 'details', return_value=(TITLE, {'001': DATE}, '가격 안내'))
-    def test_choice(self, details, search):
-        for msg in ('/등록', app.PAGE_URL, '2'):
-            self.bot.message(msg)
+    @patch.object(app, 'seat_rows', return_value=[dict(seatGradeName='S석', remainCnt=1)])
+    def test_choice(self, rows, details, search, fetch, counts):
+        self.bot.check(self.key)
+        self.bot.message('/등록')
+        self.bot.message(app.PAGE_URL)
+        for caption in ('S석', '완료'):
+            self.bot.callback(next(b['callback_data'] for row in self.send.call_args.args[1]
+                                   for b in row if caption in b['text']))
+        self.bot.message('2')
         buttons = self.send.call_args.args[1]
         self.bot.callback(buttons[0][0]['callback_data'])
         self.assertIn('S석 5만원', self.send.call_args.args[0])
         self.assertEqual(app.Bot(self.path, '42', 2, []).items[self.key]['venue'], VENUE)
+        self.assertEqual(self.bot.stats[self.key]['other']['counts'], {'R석': 5})
 
     @patch.object(app, 'fetch', return_value={'R석': 3})
     def test_link_only(self, fetch):

@@ -43,19 +43,27 @@ def summary(source, price, discount):
             '예매처·회차별로 다를 수 있습니다. 적용 기간과 증빙 조건을 확인하세요.')
 
 
-def nol(raw):
+def nol_info(raw):
     text = plain(raw)
     sections = re.split(r'(?m)^(가격|할인\s*정보|할인\s*안내|이용\s*안내|취소 및 환불규정|장소|리뷰)$', text)
-    price = discount = ''
+    amounts = {}
+    discount = ''
     for heading, body in zip(sections[1::2], sections[2::2]):
         if heading == '가격':
             body = re.split(r'NOL\s*머니|특정 기간|가격 전체 보기', body)[0]
             rows = re.findall(r'([^\n]{1,45}?)\s*([0-9][0-9,]*\s*원|무료)', body)
-            if rows:
-                price = '\n'.join(f'{grade.strip()} {amount}' for grade, amount in rows)
+            for grade, amount in rows:
+                if grade.strip():
+                    amounts.setdefault(grade.strip(), []).append(amount)
         elif heading.startswith('할인') and body.strip():
             discount = body.strip()
-    return summary('놀티켓', price, discount)
+    amounts = {grade: ' / '.join(dict.fromkeys(values)) for grade, values in amounts.items()}
+    price = '\n'.join(f'{grade} {amount}' for grade, amount in amounts.items())
+    return summary('놀티켓', price, discount), amounts
+
+
+def nol(raw):
+    return nol_info(raw)[0]
 
 
 def sac(raw):
