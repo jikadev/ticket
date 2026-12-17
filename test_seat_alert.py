@@ -1,0 +1,135 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import seat_alert as app
+
+
+class BotTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / 'watches.json'
+        self.bot = app.Bot(self.path, '42', 2, [])
+        send = patch.object(app, 'notify')
+        self.send = send.start()
+        self.addCleanup(send.stop)
+        ack = patch.object(app, 'ack')
+        ack.start()
+        self.addCleanup(ack.stop)
+
+    def say(self, text, chat=42):
+        self.bot.handle({'message': {'chat': {'id': chat}, 'text': text}})
+
+    def click(self, data, chat=42):
+        self.bot.handle({'callback_query': {'message': {'chat': {'id': chat}},
+                                           'id': 'abc', 'data': data}})
+
+    def test_delete_and_restart(self):
+        self.say('/관리')
+        name, keys = self.send.call_args.args
+        self.assertIn(app.PAGE_URL, name)
+        delete = next(b['callback_data'] for row in keys for b in row if 'callback_data' in b)
+        self.click(delete)
+        self.assertEqual(len(self.bot.items), 1)
+        confirm = self.send.call_args.args[1][0][0]['callback_data']
+        self.click(confirm, 17)
+        self.assertEqual(len(self.bot.items), 1)
+        self.click(confirm)
+        self.assertEqual(app.Bot(self.path, '42', 2, []).items, {})
+
+    @patch.object(app, 'details', return_value=('공연', {}))
+    def test_manual(self, details):
+        self.say('/등록', 5)
+        self.send.assert_not_called()
+        self.say('/등록')
+        self.say('https://example.org/ticket/products/12345678')
+        details.assert_not_called()
+        self.say('https://nol.yanolja.com/ticket/products/12345678?from=share')
+        self.say('3')
+        self.say('0')
+        self.assertEqual(len(self.bot.items), 1)
+        self.say('4')
+        item = list(app.Bot(self.path, '42', 2, []).items.values())[-1]
+        self.assertEqual((item['seq'], item['need']), ('003', 4))
+
+    @patch.object(app, 'details', return_value=('A', {'005': '금요일'}))
+    def test_auto(self, details):
+        self.say('/등록')
+        self.say(app.PAGE_URL)
+        self.say('2')
+        self.assertEqual(list(self.bot.items.values())[-1]['seq'], '005')
+
+    def test_sessions(self):
+        raw = '<meta property="og:title" content="공연"><script type="application/json">[{"playSeq":"001","playDate":"20261217"},{"playSeq":"002","playDate":"20261218"}]</script>'
+        title, shows = app.parse_page(raw)
+        self.assertEqual(title, '공연')
+        self.assertEqual(set(shows), {'001', '002'})
+
+    @patch.object(app, 'fetch', side_effect=[{'R': 1, 'S': 1}, {'R': 2, 'S': 2},
+                                          OSError(), {'R': 4, 'S': 1}])
+    def test_delta(self, fetch):
+        key = next(iter(self.bot.items))
+        for _ in range(3):
+            self.bot.check(key)
+        self.send.assert_not_called()
+        self.bot.check(key)
+        self.send.assert_called_once()
+        self.assertIn('R', self.send.call_args.args[0])
+
+    @patch.object(app, 'details', return_value=('A', {'001': '수', '002': '목'}))
+    def test_session_buttons_and_update(self, details):
+        for minimum in ('2', '5'):
+            self.say('/등록')
+            self.say(app.PAGE_URL)
+            select = self.send.call_args.args[1][1][0]['callback_data']
+            self.click(select)
+            self.say(minimum)
+        self.assertEqual(len(self.bot.items), 2)
+        item = list(self.bot.items.values())[-1]
+        self.assertEqual((item['seq'], item['need']), ('002', 5))
+
+    @patch.object(app, 'fetch', side_effect=[OSError(), {'R석': 2}])
+    def test_failure_isolated(self, fetch):
+        with patch.object(app, 'details', return_value=('A', {'002': '목'})):
+            self.say('/등록')
+            self.say(app.PAGE_URL)
+            self.say('2')
+        self.send.reset_mock()
+        for key in self.bot.items:
+            self.bot.check(key)
+        self.send.assert_called_once()
+        self.assertIn('002', self.send.call_args.args[0])
+
+
+class TransportTests(unittest.TestCase):
+    @patch.dict(app.os.environ, TG_TOKEN='test', TG_CHAT_ID='42')
+    @patch.object(app.urllib.request, 'urlopen')
+    def test_send(self, request):
+        response = request.return_value.__enter__.return_value
+        response.read.return_value = b'{"ok":true}'
+        keys = [[app.button('삭제', 'delete:id')]]
+        self.assertTrue(app.notify('공연', keys))
+        req = request.call_args.args[0]
+        body = app.json.loads(req.data)
+        self.assertEqual(body['reply_markup']['inline_keyboard'], keys)
+        self.assertEqual(body['chat_id'], '42')
+
+    @patch.object(app, 'read', return_value='{"remainSeat":[{"seatGradeName":"R","remainCnt":4}]}')
+    def test_api(self, read):
+        self.assertEqual(app.fetch('12345678', '002'), {'R': 4})
+        read.assert_called_once_with('https://nol.yanolja.com/ticket/products/api/remaining-seats?goodsCode=12345678&playSeq=002')
+
+    def test_broken_http(self):
+        from http.client import IncompleteRead
+        with patch.object(app, 'read', side_effect=IncompleteRead(b'')):
+            with tempfile.TemporaryDirectory() as tmp:
+                bot = app.Bot(Path(tmp) / 'watches.json', '42', 2, [])
+                key = next(iter(bot.items))
+                bot.check(key)
+                self.assertEqual(bot.stats[key]['fails'], 1)
+            self.assertEqual(app.details('12345678'), ('', {}))
+
+    def test_irrelevant_json(self):
+        self.assertEqual(app.parse_page('{"field":"playSeq"}'), ('', {}))

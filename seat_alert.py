@@ -9,9 +9,9 @@
     python3 seat_alert.py --min 1           # 1석만 늘어도 알림
     python3 seat_alert.py --interval 60 --max-interval 90   # 60~90초 사이 랜덤 간격
 
-상태 확인: 텔레그램에서 봇에 아무 메시지나 보내면 현재 감시 상태를 답장 (TG_CHAT_ID 본인만).
+텔레그램 /등록, /관리, /취소. --min은 첫 실행 시 기존 공연에 적용. --grades는 전체 공통.
 
-알림 조건: 직전 확인 대비 잔여석이 --min(기본 2)석 이상 한꺼번에 늘 때
+알림 조건: 직전 확인 대비 잔여석이 공연별 설정 수량 이상 한꺼번에 늘 때
           (예: 0 -> 2, 1 -> 3, 2 -> 5). 1석씩 늘면(0 -> 1 -> 2) 알림 안 함.
 API가 등급별 잔여 수만 주므로 2석이 '연석'인지는 확인 못 함 -> 좌석배치는 직접 확인.
 """
@@ -24,12 +24,15 @@ import time
 import urllib.parse
 import urllib.request
 from datetime import datetime
+import re
+import uuid
+from html.parser import HTMLParser
+from http.client import HTTPException
+from pathlib import Path
 
 GOODS_CODE = "25013840"   # 공연 번호 (URL 끝 숫자)
 PLAY_SEQ = "001"          # 회차 (12/17 19:30)
 PAGE_URL = f"https://nol.yanolja.com/ticket/products/{GOODS_CODE}"
-API = ("https://nol.yanolja.com/ticket/products/api/remaining-seats"
-       f"?goodsCode={GOODS_CODE}&playSeq={PLAY_SEQ}")
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
 ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 
@@ -53,30 +56,82 @@ def load_env(path=ENV_FILE):
             os.environ.setdefault(key, value)
 
 
-def fetch():
-    req = urllib.request.Request(API, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=15) as r:
-        data = json.load(r)
-    return {s["seatGradeName"]: s["remainCnt"] for s in data["remainSeat"]}
+def page(code):
+    return f"https://nol.yanolja.com/ticket/products/{code}"
 
 
-def notify(msg):
-    token, chat = os.environ.get("TG_TOKEN"), os.environ.get("TG_CHAT_ID")
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    body = urllib.parse.urlencode({"chat_id": chat, "text": msg}).encode()
+def read(url):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=15) as response:
+        return response.read().decode()
+
+
+def fetch(code, seq):
+    url = f"{page('api')}/remaining-seats?goodsCode={code}&playSeq={seq}"
+    rows = json.loads(read(url))["remainSeat"]
+    return {s["seatGradeName"]: int(s["remainCnt"]) for s in rows}
+
+
+class ProductPage(HTMLParser):
+    title = ""
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "meta" and attrs.get("property") == "og:title":
+            self.title = attrs.get("content") or ""
+
+
+def parse_page(raw):
+    parser = ProductPage()
+    parser.feed(raw)
+    shows = {}
+    # NOL pages may embed JSON as escaped strings in script tags.
+    for record in re.findall(r'\{[^{}]*"playSeq"[^{}]*\}', raw.replace('\\"', '"')):
+        try:
+            row = json.loads(record)
+        except ValueError:
+            continue
+        seq = str(row.get("playSeq"))
+        date = str(row.get("playDate", ""))
+        if re.fullmatch('[0-9]{1,3}', seq) and int(seq) and re.fullmatch('[0-9]{8}', date):
+            shows[seq.zfill(3)] = f"{date[:4]}-{date[4:6]}-{date[6:]} {str(row.get('playTime', ''))[:5]}".strip()
+    return parser.title[:100], shows
+
+
+def details(code):
     try:
-        urllib.request.urlopen(url, body, timeout=15)
-        return True
+        return parse_page(read(page(code)))
+    except (HTTPException, OSError, ValueError):
+        return "", {}
+
+
+def telegram(method, **params):
+    url = f"https://api.telegram.org/bot{os.environ['TG_TOKEN']}/{method}"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, json.dumps(params).encode(),
+                                    {"Content-Type": "application/json"}), timeout=15) as r:
+            return json.load(r)["ok"]
     except Exception as e:
-        print("텔레그램 전송 실패:", type(e).__name__)  # 토큰이 URL에 있어 상세 출력 안 함
+        print(method, type(e).__name__, flush=True)
         return False
+
+
+def notify(msg, buttons=None):
+    params = {"chat_id": os.environ["TG_CHAT_ID"], "text": msg}
+    if buttons:
+        params["reply_markup"] = {"inline_keyboard": buttons}
+    return telegram("sendMessage", **params)
+
+
+def ack(callback_id):
+    telegram("answerCallbackQuery", callback_query_id=callback_id)
 
 
 def get_updates(offset, timeout):
     """텔레그램 getUpdates (long polling). 실패하면 예외를 그대로 던짐."""
     token = os.environ.get("TG_TOKEN")
     q = urllib.parse.urlencode({"offset": offset, "timeout": timeout,
-                                "allowed_updates": '["message"]'})
+                                "allowed_updates": '["message","callback_query"]'})
     url = f"https://api.telegram.org/bot{token}/getUpdates?{q}"
     with urllib.request.urlopen(url, timeout=timeout + 10) as r:
         return json.load(r).get("result", [])
@@ -91,42 +146,145 @@ def skip_old_updates():
         return 0
 
 
-def fmt_duration(sec):
-    h, m = divmod(int(sec) // 60, 60)
-    return f"{h}시간 {m}분" if h else f"{m}분"
+def button(label, data):
+    return {"text": label, "callback_data": data}
 
 
-def status_text(st):
-    lines = [f"✅ 감시 중 (실행 {fmt_duration(time.time() - st['started'])}째)"]
-    if st["last_check"]:
-        lines.append(f"마지막 확인: {st['last_check']} ({'성공' if not st['fails'] else '실패'})")
-    else:
-        lines.append("마지막 확인: 아직 없음")
-    if st["fails"]:
-        lines.append(f"⚠️ 확인 실패 {st['fails']}회 연속 (마지막 오류: {st['last_error']})")
-    if st["counts"]:
-        lines.append(" · ".join(f"{g} {c}" for g, c in st["counts"].items()))
-    lines.append(st["rule"])
-    return "\n".join(lines)
+def label(item):
+    return f"{item['title']} · {item['seq']}회차 {item['date']}".strip()
 
 
-def wait_and_reply(seconds, st):
-    """seconds 동안 기다리면서, 그 사이 본인 chat에서 온 메시지에 상태를 답장."""
-    chat = str(os.environ.get("TG_CHAT_ID"))
-    end = time.time() + seconds
-    while (left := end - time.time()) > 0:
+class Bot:
+    def __init__(self, path, chat, need, grades):
+        self.path, self.chat, self.grades = path, chat, grades
+        self.pending = None
+        self.stats = {}
+        self.confirm = None
+        if path.exists():
+            self.items = json.loads(path.read_text(encoding="utf8"))
+        else:
+            self.save({uuid.uuid4().hex: dict(code=GOODS_CODE, seq=PLAY_SEQ,
+                       title=f"NOL {GOODS_CODE}", date="12/17 19:30", need=need)})
+
+    def save(self, items):
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf8")
+        tmp.replace(self.path)
+        self.items = items
+
+    def manage(self):
+        if not self.items:
+            return notify("등록된 공연이 없습니다. /등록")
+        for key, item in self.items.items():
+            url = page(item['code'])
+            st = self.stats.get(key, {})
+            counts = " · ".join(f"{g} {n}석" for g, n in st.get('counts', {}).items())
+            grades = "·".join(sorted(self.grades)) or "전체 등급"
+            notify(f"🎭 {label(item)}\n{grades} 중 같은 등급에서 {item['need']}석 이상 증가 시 알림"
+                   f"\n{st.get('status', '확인 대기')} {counts}\n{url}",
+                   [[{"text": "예매 페이지", "url": url}, button("삭제", "delete:"+key)]])
+
+    def handle(self, update):
+        cb = update.get("callback_query") or {}
+        msg = cb.get("message") or update.get("message") or {}
+        if str(msg.get("chat", {}).get("id")) != self.chat:
+            return
         try:
-            ups = get_updates(st["offset"], int(min(left, 25)))
-        except Exception as e:
-            print("텔레그램 수신 실패:", type(e).__name__, flush=True)
-            time.sleep(max(0, min(end - time.time(), 10)))
-            continue
-        for u in ups:
-            st["offset"] = u["update_id"] + 1
-            m = u.get("message") or {}
-            if str(m.get("chat", {}).get("id")) == chat:
-                print("상태 요청 받음 -> 답장", flush=True)
-                notify(status_text(st))
+            if cb:
+                ack(cb["id"])
+                return self.callback(cb.get("data", ""))
+            self.message(msg.get("text", "").strip())
+        except OSError:
+            notify("목록 저장 실패. 저장 공간과 권한을 확인하고 다시 시도해주세요.")
+
+    def callback(self, data):
+        action, _, key = data.partition(":")
+        if action == "select":
+            if self.pending and self.pending["step"] == "session":
+                token, _, seq = key.partition(":")
+                if token == self.pending["token"] and seq in self.pending["shows"]:
+                    return self.message(seq)
+            return notify("만료된 선택입니다. /등록")
+        if key not in self.items:
+            return notify("이미 삭제되었거나 변경된 항목입니다. /관리")
+        if action == "delete":
+            self.confirm = key
+            return notify(f"{label(self.items[key])} 알림을 삭제할까요?",
+                          [[button("삭제 확인", "yes:"+key), button("취소", "no:"+key)]])
+        if self.confirm != key:
+            return notify("만료된 요청입니다. /관리")
+        if action == "yes":
+            self.save({k: v for k, v in self.items.items() if k != key})
+            self.stats.pop(key, None)
+            self.confirm = None
+            return notify("삭제했습니다. /관리")
+        self.confirm = None
+        notify("삭제를 취소했습니다.")
+
+    def message(self, text):
+        if text in ("/등록", "/register"):
+            self.pending = {"step": "url", "token": uuid.uuid4().hex}
+            return notify("NOL 공연 주소를 보내주세요. 중단하려면 /취소")
+        if text in ("/취소", "/cancel", "/관리", "/manage", "/start"):
+            self.pending = self.confirm = None
+            if text in ("/관리", "/manage"):
+                return self.manage()
+            return notify("/등록 · 공연 추가\n/관리 · 목록 및 삭제\n/취소 · 입력 중단")
+        p = self.pending
+        if not p:
+            return self.manage()
+        if p["step"] == "url":
+            match = re.fullmatch(r'https://nol\.yanolja\.com/ticket/products/([0-9]{8})/?(?:[?#].*)?', text)
+            if not match:
+                return notify(f"NOL 공연 주소를 다시 보내주세요. 예시 {PAGE_URL}")
+            code = match[1]
+            title, shows = details(code)
+            p.update(code=code, title=title or f"NOL {code}", shows=shows, step="session")
+            if len(shows) == 1:
+                return self.message(next(iter(shows)))
+            if not shows:
+                return notify("회차를 조회하지 못했습니다. 예매처 회차 번호(playSeq)를 입력하세요. 예시 001")
+            options = list(sorted(shows.items()))
+            for i in range(0, len(options), 40):
+                notify("회차를 선택하세요.", [[button(f"{s} · {d}", f"select:{p['token']}:{s}")]
+                                      for s, d in options[i:i+40]])
+            return
+        if p["step"] == "session":
+            seq = text.zfill(3)
+            if not re.fullmatch('[0-9]{1,3}', text) or int(text) == 0 or (p["shows"] and seq not in p["shows"]):
+                return notify("유효한 회차 번호를 입력하세요.")
+            p.update(seq=seq, date=p["shows"].get(seq, ""), step="minimum")
+            return notify(f"{label(p)}\n같은 등급에서 한 번에 몇 석 이상 늘면 알려드릴까요?")
+        if not re.fullmatch('[0-9]{1,6}', text) or int(text) == 0:
+            return notify("1 이상의 정수를 입력하세요. 예시 2")
+        item = {field: p[field] for field in ("code", "title", "seq", "date")}
+        item["need"] = int(text)
+        key = next((k for k, v in self.items.items() if
+                    (v["code"], v["seq"]) == (p["code"], p["seq"])), uuid.uuid4().hex)
+        self.save({**self.items, key: item})
+        self.pending = None
+        notify(f"✅ {label(item)} · {item['need']}석 이상 증가 알림 설정 완료. /관리")
+
+    def check(self, key):
+        item = self.items[key]
+        st = self.stats.setdefault(key, {"fails": 0, "counts": {}})
+        stamp = datetime.now().strftime("%H:%M:%S")
+        try:
+            counts = fetch(item["code"], item["seq"])
+        except (HTTPException, OSError, ValueError, KeyError, TypeError) as e:
+            st["fails"] += 1
+            st["status"] = f"{stamp} 조회 실패 {st['fails']}회 ({type(e).__name__})"
+            if st["fails"] == 5:
+                notify(f"{label(item)} 연속 조회 실패. 회차를 확인하세요. /관리")
+            return
+        for grade, count in counts.items():
+            if self.grades and grade not in self.grades:
+                continue
+            before = st["counts"].get(grade, 0)
+            if count - before >= item["need"]:
+                notify(f"{label(item)}\n{grade} 잔여 {before} → {count}석 (+{count-before})! "
+                       f"연석 여부는 좌석배치에서 확인하세요.\n{page(item['code'])}")
+        st.update(counts=counts, fails=0, status=f"{stamp} 확인")
 
 
 def main():
@@ -134,7 +292,7 @@ def main():
     ap.add_argument("--interval", type=int, default=45, help="최소 확인 간격(초), 기본 45, 최소 20")
     ap.add_argument("--max-interval", type=int, default=80, help="최대 확인 간격(초), 기본 80")
     ap.add_argument("--grades", nargs="*", default=[], help="감시할 등급 (예: R S), 생략 시 전체")
-    ap.add_argument("--min", type=int, default=2, help="한 번에 이만큼 이상 늘면 알림 (기본 2)")
+    ap.add_argument("--min", type=int, default=2, help="첫 실행 시 기존 공연의 최소 증가 수 (기본 2)")
     ap.add_argument("--test", action="store_true", help="텔레그램 테스트 메시지만 보내고 종료")
     args = ap.parse_args()
 
@@ -148,43 +306,29 @@ def main():
 
     interval = max(args.interval, 20)  # 서버 부담 방지
     max_interval = max(args.max_interval, interval)
-    gap = f"{interval}~{max_interval}초 랜덤"
     want = {g if g.endswith("석") else g + "석" for g in (args.grades or [])}
     need = max(args.min, 1)
-    print(f"감시 시작: {PAGE_URL} (간격 {gap}, 등급 {sorted(want) or '전체'}, "
-          f"잔여 {need}석 이상 한꺼번에 증가 시 알림)", flush=True)
-
-    st = {"started": time.time(), "last_check": None, "fails": 0, "last_error": None,
-          "counts": {}, "offset": skip_old_updates(),
-          "rule": f"조건: {'·'.join(sorted(want)) or '전체'} 잔여 {need}석 이상 한꺼번에 증가 시 알림"
-                  f" / 간격 {gap}"}
-    prev, fails = {}, 0
+    bot = Bot(Path(ENV_FILE).with_name("watches.json"), os.environ["TG_CHAT_ID"], need, want)
+    offset = skip_old_updates()
     while True:
-        st["last_check"] = datetime.now().strftime("%H:%M:%S")
+        now = time.monotonic()
+        for key in bot.items:
+            if bot.stats.get(key, {}).get("due", 0) <= now:
+                bot.check(key)
+                st = bot.stats[key]
+                delay = random.uniform(interval, max_interval)
+                st["due"] = time.monotonic() + delay * 2 ** min(st["fails"], 4)
+                break
+        due = min((bot.stats.get(k, {}).get("due", 0) for k in bot.items), default=now+25)
         try:
-            now = fetch()
-            fails = 0
-            st["counts"] = now
-            print(st["last_check"], now, flush=True)
-            for grade, cnt in now.items():
-                if want and grade not in want:
-                    continue
-                before = prev.get(grade, 0)
-                if cnt - before >= need:
-                    msg = (f"{grade} 잔여 {before} -> {cnt}석 (+{cnt - before})! "
-                           f"연석 여부는 좌석배치에서 확인하세요. 지금 예매: {PAGE_URL}")
-                    print("★", msg, flush=True)
-                    notify(msg)
-            prev = now
+            updates = get_updates(offset, max(0, min(25, int(due - time.monotonic() + 1))))
         except Exception as e:
-            fails += 1
-            st["last_error"] = type(e).__name__
-            print("확인 실패:", type(e).__name__, e, flush=True)
-            if fails >= 5:
-                notify("NOL 감시가 연속 실패로 종료되었습니다 (차단 가능성).")
-                sys.exit("연속 5회 실패 - 종료")
-        st["fails"] = fails
-        wait_and_reply(random.uniform(interval, max_interval), st)
+            print("텔레그램 수신 실패", type(e).__name__, flush=True)
+            time.sleep(5)
+            continue
+        for update in updates:
+            offset = update["update_id"] + 1
+            bot.handle(update)
 
 
 if __name__ == "__main__":
