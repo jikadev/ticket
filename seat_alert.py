@@ -16,6 +16,8 @@
 API가 등급별 잔여 수만 주므로 2석이 '연석'인지는 확인 못 함 -> 좌석배치는 직접 확인.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import venues
 import json
 import os
 import random
@@ -177,6 +179,13 @@ def button(label, data):
     return {"text": label, "callback_data": data}
 
 
+def known_date(item):
+    date = re.sub(r" (\d{2})(\d{2})$", r" \1:\2", item["date"])
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2})?", date):
+        return date
+    return ""
+
+
 def label(item):
     return f"{item['title']} · {item['seq']}회차 {item['date']}".strip()
 
@@ -207,9 +216,16 @@ class Bot:
             st = self.stats.get(key, {})
             counts = " · ".join(f"{g} {n}석" for g, n in st.get('counts', {}).items())
             grades = "·".join(sorted(self.grades)) or "전체 등급"
+            rows = [[{"text": "놀티켓 예매", "url": url}, button("삭제", "delete:"+key)]]
+            rows.append([button("다른 예매처 검색", "search:"+key)])
+            extra = ""
+            if "venue" in item:
+                v = item["venue"]
+                status = st.get("other", {}).get("status", "확인 대기") if "time_id" in v else "링크만 제공"
+                extra = f"\n{v['name']} · {v['title']} · {v['date']} · {status}"
+                rows.append([{"text": v["name"], "url": v["url"]}, button("연결 해제", "unlink:"+key)])
             notify(f"🎭 {label(item)}\n{grades} 중 같은 등급에서 {item['need']}석 이상 증가 시 알림"
-                   f"\n{st.get('status', '확인 대기')} {counts}\n{url}",
-                   [[{"text": "예매 페이지", "url": url}, button("삭제", "delete:"+key)]])
+                   f"\n{st.get('status', '확인 대기')} {counts}\n{url}{extra}", rows)
 
     def handle(self, update):
         cb = update.get("callback_query") or {}
@@ -232,8 +248,24 @@ class Bot:
                 if token == self.pending["token"] and seq in self.pending["shows"]:
                     return self.message(seq)
             return notify("만료된 선택입니다. /등록")
+        if action == "pick":
+            p = self.pending
+            token, _, index = key.partition(":")
+            if not p or p["step"] != "venue" or token != p["token"] or p["key"] not in self.items:
+                return notify("만료된 선택입니다. /관리")
+            if index == "no":
+                self.pending = None
+                return notify("기존 설정을 유지합니다. /관리")
+            if index.isdecimal() and int(index) < len(p["choices"]):
+                return self.change_venue(p["key"], p["choices"][int(index)])
+            return
         if key not in self.items:
             return notify("이미 삭제되었거나 변경된 항목입니다. /관리")
+        if action == "search":
+            self.pending = {"step": "lookup", "key": key}
+            return notify(f"{label(self.items[key])}\n날짜, 시간, 공연명을 입력하세요.\n예시 2026-12-20 17:00 크리스마스 지브리 탱고")
+        if action == "unlink":
+            return self.change_venue(key, None)
         if action == "delete":
             self.confirm = key
             return notify(f"{label(self.items[key])} 알림을 삭제할까요?",
@@ -261,6 +293,22 @@ class Bot:
         p = self.pending
         if not p:
             return self.manage()
+        if p["step"] == "lookup":
+            try:
+                datetime.strptime(text[:16], "%Y-%m-%d %H:%M")
+                if text[16:17] != " " or not text[17:].strip() or len(text) > 150:
+                    raise ValueError
+            except ValueError:
+                return notify("예시처럼 입력하세요. 2026-12-20 17:00 크리스마스 지브리 탱고")
+            if p["key"] not in self.items:
+                self.pending = None
+                return notify("삭제된 공연입니다. /관리")
+            date = known_date(self.items[p["key"]])
+            if date and not venues.matches(date, text[:16]):
+                return notify(f"등록된 일시({date})와 일치하는 회차를 입력하세요.")
+            return self.suggest(p["key"], text[17:].strip(), text[:16])
+        if p["step"] == "venue":
+            return notify("위 버튼을 선택하거나 /취소 를 보내세요.")
         if p["step"] == "url":
             match = re.fullmatch(r'https://nol\.yanolja\.com/ticket/products/([0-9]{8})/?(?:[?#].*)?', text)
             if not match:
@@ -289,30 +337,94 @@ class Bot:
         item["need"] = int(text)
         key = next((k for k, v in self.items.items() if
                     (v["code"], v["seq"]) == (p["code"], p["seq"])), uuid.uuid4().hex)
+        if key in self.items and "venue" in self.items[key]:
+            item["venue"] = self.items[key]["venue"]
         self.save({**self.items, key: item})
         self.pending = None
-        notify(f"✅ {label(item)} · {item['need']}석 이상 증가 알림 설정 완료. /관리")
+        done = f"✅ {label(item)} · {item['need']}석 이상 증가 알림 설정 완료. /관리"
+        date = known_date(item)
+        if not item["title"].startswith("NOL ") and date:
+            notify(done)
+            return self.suggest(key, item["title"], date)
+        notify(done + "\n회차 정보가 부족합니다. 다른 예매처도 찾을까요?",
+               [[button("공연명과 일시로 검색", "search:"+key)]])
+
+    def suggest(self, key, title, date):
+        notify("예술의전당과 롯데콘서트홀에서 같은 공연을 찾고 있습니다.")
+        choices, errors = venues.search(title, date)
+        note = "조회 실패 · " + ", ".join(errors) + "\n" if errors else ""
+        if not choices:
+            self.pending = None
+            return notify(note + "일치하는 회차를 찾지 못했습니다. /관리에서 다시 검색할 수 있습니다.")
+        token = uuid.uuid4().hex
+        self.pending = dict(step="venue", token=token, key=key, choices=choices)
+        rows = []
+        for i, choice in enumerate(choices[:8]):
+            mode = "잔여석 감시" if "time_id" in choice else "링크만 추가"
+            rows.append([button(f"{choice['name']} · {mode}", f"pick:{token}:{i}"),
+                         {"text": "공연 확인", "url": choice["url"]}])
+            note += f"\n{i+1}. {choice['name']} · {choice['title']}\n{choice['date']} · {mode}\n"
+            rows[-1][0]["text"] = f"{i+1}. " + rows[-1][0]["text"]
+        rows.append([button("추가하지 않기", "pick:"+token+":no")])
+        return notify(f"{label(self.items[key])}\n같은 공연·장소·회차인지 확인 후 선택하세요.\n{note}", rows)
+
+    def change_venue(self, key, venue):
+        item = self.items[key].copy()
+        if venue:
+            item["venue"] = venue
+        else:
+            item.pop("venue", None)
+        self.save({**self.items, key: item})
+        st = self.stats.get(key, {})
+        st.pop("other", None)
+        st["due"] = 0
+        self.pending = None
+        notify(f"{label(item)} · {venue['name'] if venue else '놀티켓만'} 설정 완료. /관리")
 
     def check(self, key):
         item = self.items[key]
         st = self.stats.setdefault(key, {"fails": 0, "counts": {}})
         stamp = datetime.now().strftime("%H:%M:%S")
-        try:
-            counts = fetch(item["code"], item["seq"])
-        except (HTTPException, OSError, ValueError, KeyError, TypeError) as e:
-            st["fails"] += 1
-            st["status"] = f"{stamp} 조회 실패 {st['fails']}회 ({type(e).__name__})"
-            if st["fails"] == 5:
-                notify(f"{label(item)} 연속 조회 실패. 회차를 확인하세요. /관리")
-            return
-        for grade, count in counts.items():
-            if self.grades and grade not in self.grades:
-                continue
-            before = st["counts"].get(grade, 0)
-            if count - before >= item["need"]:
-                notify(f"{label(item)}\n{grade} 잔여 {before} → {count}석 (+{count-before})! "
-                       f"연석 여부는 좌석배치에서 확인하세요.\n{page(item['code'])}")
-        st.update(counts=counts, fails=0, status=f"{stamp} 확인")
+        venue = item.get("venue")
+        sources = [("놀티켓", page(item["code"]), st, lambda: fetch(item["code"], item["seq"]))]
+        if venue and "time_id" in venue:
+            other = st.setdefault("other", {"fails": 0, "counts": {}})
+            sources.append((venue["name"], venue["url"], other, lambda: venues.counts(venue)))
+
+        lines, links = [], []
+        with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+            tasks = [(name, url, state, pool.submit(load)) for name, url, state, load in sources]
+            for name, url, state, task in tasks:
+                try:
+                    counts = task.result()
+                except venues.ERRORS as e:
+                    # Keep each seller's last successful snapshot across transient errors.
+                    state["errors"] = state.get("errors", 0) + 1
+                    state["status"] = f"{stamp} 조회 실패 {state['errors']}회 ({type(e).__name__})"
+                    if state["errors"] == 5:
+                        notify(f"{label(item)} · {name} 연속 조회 실패. 회차를 확인하세요. /관리")
+                    continue
+                changes = []
+                for grade, count in counts.items():
+                    if self.grades and grade not in self.grades:
+                        continue
+                    before = state["counts"].get(grade, 0)
+                    if count - before >= item["need"]:
+                        changes.append(f"{grade} {before} → {count}석 (+{count-before})")
+                if changes:
+                    lines.append(name + " · " + ", ".join(changes))
+                    links.append([{"text": name + " 예매", "url": url}])
+                state.update(counts=counts, errors=0, status=f"{stamp} 확인")
+        st["fails"] = min(state.get("errors", 0) for _, _, state, _ in sources)
+        if lines:
+            if venue and "time_id" not in venue:
+                lines.append(venue["name"] + " · 링크만 제공 (잔여석 미확인)")
+                links.append([{"text": venue["name"] + " 링크 · 잔여석 미확인", "url": venue["url"]}])
+            if len(links) > 1 and venue and "time_id" in venue:
+                if lines[0].partition(" · ")[2] == lines[1].partition(" · ")[2]:
+                    lines = ["놀티켓 / " + venue["name"] + " · " + lines[0].partition(" · ")[2]]
+                lines.append("같은 좌석이 여러 예매처에 표시될 수 있습니다.")
+            notify("\n".join([label(item), *lines, "연석 여부는 좌석배치에서 확인하세요."]), links)
 
 
 def main():
