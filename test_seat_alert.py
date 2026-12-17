@@ -26,6 +26,11 @@ class BotTests(unittest.TestCase):
         self.bot.handle({'callback_query': {'message': {'chat': {'id': chat}},
                                            'id': 'abc', 'data': data}})
 
+    def test_registration_links_to_ticket_home(self):
+        for text in ('/등록', '/register', '잘못된 주소'):
+            self.say(text)
+            self.assertIn('https://nol.yanolja.com/ticket', self.send.call_args.args[0].split())
+
     def test_delete_and_restart(self):
         self.say('/관리')
         name, keys = self.send.call_args.args
@@ -133,3 +138,25 @@ class TransportTests(unittest.TestCase):
 
     def test_irrelevant_json(self):
         self.assertEqual(app.parse_page('{"field":"playSeq"}'), ('', {}))
+
+    @patch.dict(app.os.environ, TG_CHAT_ID='42')
+    @patch.object(app, 'telegram', return_value=True)
+    def test_menu(self, api):
+        self.assertTrue(app.setup_menu())
+        first, _, second = api.call_args_list
+        self.assertEqual(first.args, ('setMyCommands',))
+        self.assertEqual(first.kwargs['scope'], {'type': 'chat', 'chat_id': '42'})
+        self.assertEqual([c['command'] for c in first.kwargs['commands']],
+                         ['register', 'manage', 'cancel', 'start'])
+        self.assertEqual(second.args, ('setChatMenuButton',))
+        self.assertEqual(second.kwargs, {'chat_id': '42', 'menu_button': {'type': 'commands'}})
+
+    @patch.dict(app.os.environ, TG_CHAT_ID='42')
+    @patch.object(app, 'telegram', return_value=True)
+    def test_korean_menu(self, api):
+        app.setup_menu()
+        self.assertEqual(api.call_args_list[1].kwargs.get('language_code'), 'ko')
+
+    def test_pending_registration(self):
+        with patch.object(app, 'get_updates', return_value=[{'update_id': 14, 'message': {'date': int(app.time.time()), 'text': '/register'}}]):
+            self.assertLessEqual(app.start_offset(), 14)

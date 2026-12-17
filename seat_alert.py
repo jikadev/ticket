@@ -32,7 +32,8 @@ from pathlib import Path
 
 GOODS_CODE = "25013840"   # 공연 번호 (URL 끝 숫자)
 PLAY_SEQ = "001"          # 회차 (12/17 19:30)
-PAGE_URL = f"https://nol.yanolja.com/ticket/products/{GOODS_CODE}"
+TICKET_HOME = "https://nol.yanolja.com/ticket"
+PAGE_URL = f"{TICKET_HOME}/products/{GOODS_CODE}"
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
 ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 
@@ -110,10 +111,32 @@ def telegram(method, **params):
     try:
         with urllib.request.urlopen(urllib.request.Request(url, json.dumps(params).encode(),
                                     {"Content-Type": "application/json"}), timeout=15) as r:
-            return json.load(r)["ok"]
+            ok = json.load(r)["ok"]
+            if method == "sendMessage" and ok:
+                print("텔레그램 메시지 전송 성공", flush=True)
+            return ok
     except Exception as e:
         print(method, type(e).__name__, flush=True)
         return False
+
+
+def setup_menu():
+    chat = os.environ["TG_CHAT_ID"]
+    commands = [
+        {"command": "register", "description": "등록 · 공연 빈자리 알림 추가"},
+        {"command": "manage", "description": "관리 · 등록 목록 확인 및 삭제"},
+        {"command": "cancel", "description": "취소 · 진행 중인 입력 중단"},
+        {"command": "start", "description": "도움말 · 사용법 보기"},
+    ]
+    if not telegram("setMyCommands", scope={"type": "chat", "chat_id": chat},
+                    commands=commands):
+        return False
+    if not telegram("setMyCommands", scope={"type": "chat", "chat_id": chat},
+                    commands=commands, language_code="ko"):
+        return False
+    # Telegram only supports custom menu buttons in private chats.
+    return chat.startswith("-") or telegram(
+        "setChatMenuButton", chat_id=chat, menu_button={"type": "commands"})
 
 
 def notify(msg, buttons=None):
@@ -137,13 +160,17 @@ def get_updates(offset, timeout):
         return json.load(r).get("result", [])
 
 
-def skip_old_updates():
-    """시작 전에 쌓여 있던 메시지는 무시하고, 그 다음 update_id를 offset으로 돌려줌."""
+def start_offset():
+    """최근 10분 이내에 도착한 명령은 재시작 후에도 처리한다."""
     try:
-        ups = get_updates(-1, 0)
-        return ups[-1]["update_id"] + 1 if ups else 0
+        updates = get_updates(0, 0)
     except Exception:
         return 0
+    cutoff = time.time() - 600
+    for update in updates:
+        if update.get("message", {}).get("date", 0) >= cutoff:
+            return update["update_id"]
+    return updates[-1]["update_id"] + 1 if updates else 0
 
 
 def button(label, data):
@@ -224,7 +251,8 @@ class Bot:
     def message(self, text):
         if text in ("/등록", "/register"):
             self.pending = {"step": "url", "token": uuid.uuid4().hex}
-            return notify("NOL 공연 주소를 보내주세요. 중단하려면 /취소")
+            return notify(f"놀티켓에서 공연을 찾은 뒤 상세 페이지 주소를 보내주세요.\n"
+                          f"🔗 놀티켓 메인 {TICKET_HOME}\n\n중단하려면 /취소")
         if text in ("/취소", "/cancel", "/관리", "/manage", "/start"):
             self.pending = self.confirm = None
             if text in ("/관리", "/manage"):
@@ -236,7 +264,7 @@ class Bot:
         if p["step"] == "url":
             match = re.fullmatch(r'https://nol\.yanolja\.com/ticket/products/([0-9]{8})/?(?:[?#].*)?', text)
             if not match:
-                return notify(f"NOL 공연 주소를 다시 보내주세요. 예시 {PAGE_URL}")
+                return notify(f"공연 상세 페이지 주소를 다시 보내주세요.\n예시 {PAGE_URL}\n🔗 놀티켓 메인 {TICKET_HOME}")
             code = match[1]
             title, shows = details(code)
             p.update(code=code, title=title or f"NOL {code}", shows=shows, step="session")
@@ -309,7 +337,9 @@ def main():
     want = {g if g.endswith("석") else g + "석" for g in (args.grades or [])}
     need = max(args.min, 1)
     bot = Bot(Path(ENV_FILE).with_name("watches.json"), os.environ["TG_CHAT_ID"], need, want)
-    offset = skip_old_updates()
+    if not setup_menu():
+        print("텔레그램 메뉴 설정에 실패했습니다. 감시는 계속합니다.", flush=True)
+    offset = start_offset()
     while True:
         now = time.monotonic()
         for key in bot.items:
@@ -329,6 +359,7 @@ def main():
         for update in updates:
             offset = update["update_id"] + 1
             bot.handle(update)
+            print("텔레그램 요청 처리", flush=True)
 
 
 if __name__ == "__main__":
