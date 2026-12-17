@@ -55,9 +55,10 @@ class BotTests(unittest.TestCase):
 
     def test_delete_and_restart(self):
         self.say('/관리')
+        self.click(self.send.call_args.args[1][0][0]['callback_data'])
         name, keys = self.send.call_args.args
         self.assertIn(app.PAGE_URL, name)
-        delete = next(b['callback_data'] for row in keys for b in row if 'callback_data' in b)
+        delete = next(b['callback_data'] for row in keys for b in row if b['text'] == '삭제')
         self.click(delete)
         self.assertEqual(len(self.bot.items), 1)
         confirm = self.send.call_args.args[1][0][0]['callback_data']
@@ -232,6 +233,7 @@ class BotTests(unittest.TestCase):
         self.bot.check(key)
         self.assertNotIn('S석', self.send.call_args.args[0])
         self.say('/관리')
+        self.click(self.send.call_args.args[1][0][0]['callback_data'])
         self.assertIn('R석', self.send.call_args.args[0])
         self.press('수정')
         self.press('최소')
@@ -245,10 +247,12 @@ class BotTests(unittest.TestCase):
         self.assertEqual(self.send.call_count, calls)
         self.press('취소')
         self.say('/관리')
+        self.click(self.send.call_args.args[1][0][0]['callback_data'])
         self.press('수정')
         self.click(old_save)
         self.assertIn('만료', self.send.call_args.args[0])
         self.say('/관리')
+        self.click(self.send.call_args.args[1][0][0]['callback_data'])
         self.press('수정')
         self.press('등급')
         self.all_grades()
@@ -277,6 +281,7 @@ class BotTests(unittest.TestCase):
         self.assertEqual(self.bot.items[key]['venue'], venue)
         self.search.assert_called_once_with('공연', venue['date'])
         self.say('/관리')
+        self.click(self.send.call_args.args[1][0][0]['callback_data'])
         self.press('수정')
         self.press('등급')
         self.assertIn('✅ 전체', str(self.send.call_args.args[1]))
@@ -285,6 +290,7 @@ class BotTests(unittest.TestCase):
         key = next(iter(self.bot.items))
         self.bot.grades = {'R석'}
         self.say('/관리')
+        self.click(self.send.call_args.args[1][0][0]['callback_data'])
         self.press('수정')
         self.press('최소')
         self.say('4')
@@ -293,6 +299,7 @@ class BotTests(unittest.TestCase):
         self.assertNotIn('grades', saved)
         self.assertEqual(saved['need'], 4)
         self.say('/관리')
+        self.click(self.send.call_args.args[1][0][0]['callback_data'])
         self.press('수정')
         save = self.data('저장')
         self.click('delete:' + key)

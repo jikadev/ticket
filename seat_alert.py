@@ -282,6 +282,51 @@ def seat_changes(state, counts, wanted, need):
     return changes
 
 
+PAGE_SIZE = 10
+
+
+def menu_item(item):
+    # The original bundled watch predates stored performance names and ISO dates.
+    if (item["code"], item["seq"], item["date"]) == (GOODS_CODE, PLAY_SEQ, "12/17 19:30"):
+        item = dict(item, date="2026-12-17 19:30")
+        if item["title"] == f"NOL {GOODS_CODE}":
+            item["title"] = "2026 서울시향 얍 판 츠베덴의 베토벤 환희의 송가 ①"
+    elif known_date(item):
+        item = dict(item, date=known_date(item))
+    return item
+
+
+def performance_info(raw):
+    """Use only published text, preserving role and work names as printed."""
+    sections = {"출연진": [], "연주곡": []}
+    active = None
+    for line in prices.plain(raw).splitlines():
+        heading = line.strip(" []【】<>:·▶■").replace(" ", "").casefold()
+        if heading in ("가격", "할인정보", "이용안내", "예매안내", "공연소개", "상품상세"):
+            active = None
+        elif heading in ("출연진", "출연", "연주자", "artists", "cast"):
+            active = "출연진"
+        elif heading in ("프로그램", "연주곡", "연주곡목", "곡목", "program", "programme"):
+            active = "연주곡"
+        elif line.startswith(("※", "*", "[", "■")) or len(line) > 180:
+            active = None
+        else:
+            if re.match(r"^(지휘자?|협연자?|연주단체|오케스트라|연주)\s*[:/|｜]", line):
+                active = "출연진"
+            if active and line not in sections[active]:
+                sections[active].append(line)
+    parts = [title + "\n" + "\n".join(lines) for title, lines in sections.items() if lines]
+    return "\n\n".join(parts)
+
+
+def menu_message(chat, message_id, text, rows):
+    if message_id is not None:
+        if telegram("editMessageText", chat_id=chat, message_id=message_id, text=text,
+                    link_preview_options={"is_disabled": True}, reply_markup={"inline_keyboard": rows}):
+            return
+    return notify(text, rows)
+
+
 class Bot:
     def __init__(self, path, chat, need, grades):
         self.path, self.chat, self.grades = path, chat, grades
@@ -304,23 +349,60 @@ class Bot:
         grades = "·".join(sorted(item.get("grades", self.grades))) or "전체 등급"
         return f"{grades} 중 같은 등급에서 {item['need']}석 이상 증가 시 알림"
 
-    def manage(self):
+    def manage(self, message_id=None, number=0):
         if not self.items:
-            return notify("등록된 공연이 없습니다. /등록")
-        for key, item in self.items.items():
-            url = page(item['code'])
-            st = self.stats.get(key, {})
-            counts = " · ".join(f"{g} {n}석" for g, n in st.get('counts', {}).items())
-            rows = [[{"text": "놀티켓 예매", "url": url}, button("삭제", "delete:"+key)]]
-            rows.append([button("수정", "edit:"+key), button("다른 예매처 검색", "search:"+key)])
-            extra = ""
+            return menu_message(self.chat, message_id, "등록된 공연이 없습니다. /등록", [])
+        ordered = [(key, menu_item(item)) for key, item in self.items.items()]
+        ordered.sort(key=lambda pair: (not bool(known_date(pair[1])), pair[1]["date"] or "미정",
+                                       pair[1]["title"], pair[1]["seq"]))
+        last = (len(ordered) - 1) // PAGE_SIZE
+        number = min(number, last)
+        start = number * PAGE_SIZE
+        rows = []
+        for key, item in ordered[start:start + PAGE_SIZE]:
+            date = item["date"] or "날짜 미확인"
+            rows.append([button(f"{date} · {item['title']}", f"view:{number}:{key}")])
+        nav = []
+        if number:
+            nav.append(button("← 이전", f"list:{number-1}"))
+        if number < last:
+            nav.append(button("다음 →", f"list:{number+1}"))
+        if nav:
+            rows.append(nav)
+        return menu_message(self.chat, message_id, f"등록한 공연 ({len(ordered)})", rows)
+
+    def show_watch(self, key, message_id, number, info=False):
+        item = menu_item(self.items[key])
+        url = page(item["code"])
+        back = button("← 목록", f"list:{number}")
+        if info:
+            try:
+                published = performance_info(read(url))
+                body = published or "출연진과 연주곡을 본문에서 확인할 수 없습니다."
+            except venues.ERRORS:
+                body = "공연 정보를 불러오지 못했습니다."
+            if len(body) > 1750:
+                body = body[:1700] + "\n… 전체 내용은 원문에서 확인하세요."
+            rows = [[{"text": "놀티켓 원문", "url": url}]]
             if "venue" in item:
-                v = item["venue"]
-                status = st.get("other", {}).get("status", "확인 대기") if "time_id" in v else "링크만 제공"
-                extra = f"\n{v['name']} · {v['title']} · {v['date']} · {status}"
-                rows.append([{"text": v["name"], "url": v["url"]}, button("연결 해제", "unlink:"+key)])
-            notify(f"🎭 {label(item)}\n{self.conditions(item)}"
-                   f"\n{st.get('status', '확인 대기')} {counts}\n{url}{extra}", rows)
+                rows[0].append({"text": item["venue"]["name"], "url": item["venue"]["url"]})
+            rows.append([button("← 상세", f"view:{number}:{key}"), back])
+            return menu_message(self.chat, message_id, f"🎼 {label(item)}\n\n{body}", rows)
+
+        st = self.stats.get(key, {})
+        counts = " · ".join(f"{g} {n}석" for g, n in st.get("counts", {}).items())
+        rows = [[{"text": "놀티켓 예매", "url": url}, button("다른 예매처 검색", "search:"+key)],
+                [button("수정", "edit:"+key), button("삭제", "delete:"+key)]]
+        extra = ""
+        if "venue" in item:
+            v = item["venue"]
+            status = st.get("other", {}).get("status", "확인 대기") if "time_id" in v else "링크만 제공"
+            extra = f"\n{v['name']} · {v['title']} · {v['date']} · {status}"
+            rows.append([{"text": v["name"], "url": v["url"]}, button("연결 해제", "unlink:"+key)])
+        rows.append([button("🎼 공연 정보", f"info:{number}:{key}"), back])
+        text = (f"🎭 {label(item)}\n{self.conditions(item)}"
+                f"\n{st.get('status', '확인 대기')} {counts}\n{url}{extra}")
+        return menu_message(self.chat, message_id, text, rows)
 
     def handle(self, update):
         cb = update.get("callback_query") or {}
@@ -330,13 +412,20 @@ class Bot:
         try:
             if cb:
                 ack(cb["id"])
-                return self.callback(cb.get("data", ""))
+                return self.callback(cb.get("data", ""), msg.get("message_id"))
             self.message(msg.get("text", "").strip())
         except OSError:
             notify("목록 저장 실패. 저장 공간과 권한을 확인하고 다시 시도해주세요.")
 
-    def callback(self, data):
+    def callback(self, data, message_id=None):
         action, _, key = data.partition(":")
+        if action in ("list", "view", "info"):
+            number, _, key = key.partition(":")
+            if not re.fullmatch("[0-9]{1,8}", number):
+                return self.manage(message_id)
+            if action == "list" or key not in self.items:
+                return self.manage(message_id, int(number))
+            return self.show_watch(key, message_id, int(number), info=action == "info")
         if action in ("draft", "grade", "select"):
             p = self.pending
             token, _, value = key.partition(":")
