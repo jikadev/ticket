@@ -12,6 +12,13 @@ class BotTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / 'watches.json'
         self.bot = app.Bot(self.path, '42', 2, [])
+        # 기존 테스트는 공연장을 매 확인마다 조회하는 동작을 검증한다.
+        interval = patch.object(app, 'VENUE_INTERVAL', (0, 0))
+        interval.start()
+        self.addCleanup(interval.stop)
+        venue_check = patch.object(app, 'VENUE_CHECK', True)
+        venue_check.start()
+        self.addCleanup(venue_check.stop)
         send = patch.object(app, 'notify')
         self.send = send.start()
         self.addCleanup(send.stop)
@@ -47,6 +54,20 @@ class BotTests(unittest.TestCase):
     def click(self, data, chat=42):
         self.bot.handle({'callback_query': {'message': {'chat': {'id': chat}},
                                            'id': 'abc', 'data': data}})
+
+    @patch.object(app, 'details', return_value=('공연', {'001': '금'}, '가격 안내'))
+    def test_rapid_grades_from_one_keyboard(self, details):
+        self.say('/등록')
+        self.say(app.PAGE_URL)
+        taps = [self.data(name) for name in ('R석', 'S석', 'A석', 'S석', '완료')]
+        for data in taps:
+            self.click(data)
+        self.assertEqual(self.bot.pending['step'], 'minimum')
+        self.assertCountEqual(self.bot.pending['grades'], ['R석', 'A석'])
+        self.say('/등록')
+        self.say(app.PAGE_URL)
+        self.click(taps[0])
+        self.assertFalse(self.bot.pending['selected'])
 
     def test_registration_links_to_ticket_home(self):
         for text in ('/등록', '/register', '잘못된 주소'):
@@ -91,6 +112,31 @@ class BotTests(unittest.TestCase):
         self.say('2')
         self.assertEqual(list(self.bot.items.values())[-1]['seq'], '005')
 
+    @patch.object(app.venues, 'counts', side_effect=[OSError(), {'R석': 10}, {'R석': 12}])
+    @patch.object(app, 'fetch', side_effect=[{'R석': 23}, {'R석': 23}, {'R석': 25}])
+    def test_restart_baseline_per_seller(self, fetch, counts):
+        key = next(iter(self.bot.items))
+        self.bot.items[key]['venue'] = dict(name='롯데', url='url', time_id=1)
+        self.bot.save(self.bot.items)
+        restarted = app.Bot(self.path, '42', 2, [])
+        restarted.check(key)
+        restarted.check(key)
+        self.send.assert_not_called()
+        restarted.check(key)
+        self.send.assert_called_once()
+        text = self.send.call_args.args[0]
+        self.assertIn('23 → 25', text)
+        self.assertIn('10 → 12', text)
+
+    @patch.object(app, 'fetch', side_effect=[{}, {'R석': 23}])
+    def test_restart_sold_out_then_available(self, fetch):
+        restarted = app.Bot(self.path, '42', 2, [])
+        key = next(iter(restarted.items))
+        restarted.check(key)
+        self.send.assert_not_called()
+        restarted.check(key)
+        self.assertIn('0 → 23', self.send.call_args.args[0])
+
     def test_sessions(self):
         raw = '<meta property="og:title" content="공연"><script type="application/json">[{"playSeq":"001","playDate":"20261217"},{"playSeq":"002","playDate":"20261218"}]</script>'
         title, shows = app.parse_page(raw)
@@ -121,7 +167,7 @@ class BotTests(unittest.TestCase):
         item = list(self.bot.items.values())[-1]
         self.assertEqual((item['seq'], item['need']), ('002', 5))
 
-    @patch.object(app, 'fetch', side_effect=[OSError(), {'R석': 2}])
+    @patch.object(app, 'fetch', side_effect=[OSError(), {'R석': 23}, {'R석': 25}])
     def test_failure_isolated(self, fetch):
         with patch.object(app, 'details', return_value=('A', {'002': '목'}, '가격 안내')):
             self.say('/등록')
@@ -131,7 +177,10 @@ class BotTests(unittest.TestCase):
         self.send.reset_mock()
         for key in self.bot.items:
             self.bot.check(key)
+        self.send.assert_not_called()
+        self.bot.check(next(k for k, w in self.bot.items.items() if w['seq'] == '002'))
         self.send.assert_called_once()
+        self.assertIn('23 → 25', self.send.call_args.args[0])
         self.assertIn('002', self.send.call_args.args[0])
 
 
@@ -140,7 +189,7 @@ class BotTests(unittest.TestCase):
         self.say('/등록')
         self.say(app.PAGE_URL)
         read.assert_called_once()
-        self.assertIn('학생 10%', self.send.call_args_list[-2].args[0])
+        self.assertIn('학생 10%', self.send.call_args.args[0])
         self.assertEqual(self.bot.pending['step'], 'session')
 
     @patch.object(app.venues, 'read', return_value='<span>가격</span><span>S석 10,000원</span>')
@@ -231,7 +280,10 @@ class BotTests(unittest.TestCase):
         self.bot.grades = {'R석'}
         self.bot.items[key]['venue'] = dict(name='예당', title='공연', date='금', url='url')
         self.bot.check(key)
-        self.assertNotIn('S석', self.send.call_args.args[0])
+        self.send.assert_not_called()
+        fetch.return_value = {'R석': 3, 'S석': 8}
+        self.bot.check(key)
+        self.send.assert_not_called()
         self.say('/관리')
         self.click(self.send.call_args.args[1][0][0]['callback_data'])
         self.assertIn('R석', self.send.call_args.args[0])
@@ -317,11 +369,12 @@ class BotTests(unittest.TestCase):
         self.assertEqual(self.bot.pending['step'], 'grades')
         old_done = self.data('완료')
         self.press('45,000원')
-        done = self.data('완료')
+        self.click(old_done.rsplit(':', 1)[0] + ':999')
+        self.assertIn('만료', self.send.call_args.args[0])
+        self.click(old_done)
+        self.assertEqual(self.bot.pending['step'], 'minimum')
         self.click(old_done)
         self.assertIn('만료', self.send.call_args.args[0])
-        self.click(done.rsplit(':', 1)[0] + ':999')
-        self.click(done)
         self.say('3')
         self.assertEqual(next(iter(self.bot.items.values()))['grades'], ['R석'])
 
@@ -365,9 +418,9 @@ class TransportTests(unittest.TestCase):
     @patch.object(app.urllib.request, 'urlopen')
     def test_send(self, request):
         response = request.return_value.__enter__.return_value
-        response.read.return_value = b'{"ok":true}'
+        response.read.return_value = b'{"ok":true,"result":{"message_id":88}}'
         keys = [[app.button('삭제', 'delete:id')]]
-        self.assertTrue(app.notify('공연', keys))
+        self.assertEqual(app.notify('공연', keys), 88)
         req = request.call_args.args[0]
         body = app.json.loads(req.data)
         self.assertEqual(body['reply_markup']['inline_keyboard'], keys)
@@ -417,6 +470,15 @@ class TransportTests(unittest.TestCase):
 class SingleSessionTests(unittest.TestCase):
     raw = r'''<script>self.__next_f.push([1,"{\"goodsName\":\"KBS교향악단 제834회 정기연주회\",\"playStartDate\":\"2027-01-15\",\"playEndDate\":\"2027-01-15\",\"playTimeInfo\":\"2027년 1월 15일(금) 오후 7시 30분\"}"])</script>'''
 
+    @patch.object(app, 'read')
+    def test_short_year_matches_product_date(self, read):
+        raw = self.raw.replace('2027-01-15', '2027-06-18').replace(
+            '2027년 1월 15일(금) 오후 7시 30분', '27년 6월 18일 (금) 19:30')
+        read.side_effect = [raw, '{"remainSeat":[{"playSeq":"001"}]}',
+                            raw.replace('27년', '28년')]
+        self.assertEqual(app.details('26016323')[1], {'001': '2027-06-18 19:30'})
+        self.assertEqual(app.details('26016323')[1], {})
+
     @patch.object(app, 'notify')
     @patch.object(app, 'read')
     def test_single_sold_out(self, read, send):
@@ -447,3 +509,23 @@ class SingleSessionTests(unittest.TestCase):
             title, shows, _ = app.details('26015428')
             self.assertFalse(shows)
             self.assertIn('KBS', title)
+
+    @patch.object(app, 'seat_rows', return_value=[{'playSeq': '001'}])
+    def test_single_session_list_markers(self, seats):
+        def parse(info):
+            raw = app.json.dumps(dict(playStartDate='2027-10-29', playEndDate='2027-10-29',
+                                      playTimeInfo=info), ensure_ascii=False)
+            return app.single_session(raw, '26016262')
+
+        date = '2027년 10월 29일(금) 오후 7시 30분'
+        for info in ('- ' + date, '　• ' + date + '　', '※ 27년 10월 29일 (금) 19:30',
+                     '—' + date, '▶ ' + date):
+            with self.subTest(info=info):
+                self.assertEqual(parse(info), {'001': '2027-10-29 19:30'})
+
+        seats.reset_mock()
+        for info in ('- ' + date + ', 오후 9시', '• ' + date.replace('29일', '28일'),
+                     '예매 시작 - ' + date, '- 19:30 ~ 21:30', '- 1시 / 2시'):
+            with self.subTest(info=info):
+                self.assertEqual(parse(info), {})
+        seats.assert_not_called()

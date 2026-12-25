@@ -8,6 +8,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from difflib import SequenceMatcher
+from html.parser import HTMLParser
 from http.client import HTTPException
 from http.cookiejar import CookieJar
 
@@ -36,6 +37,66 @@ def matches(date, other):
     return date[:10] == other[:10] and (len(date) == 10 or date == other)
 
 
+class _VenuePage(HTMLParser):
+    title = ''
+    description = ''
+
+    def __init__(self, raw):
+        super().__init__()
+        self.feed(raw)
+
+    def handle_starttag(self, tag, attrs):
+        if tag != 'meta':
+            return
+        attrs = dict(attrs)
+        content = (attrs.get('content') or '').strip()
+        if attrs.get('property') == 'og:title':
+            self.title = content
+        elif attrs.get('property') == 'og:description':
+            self.description += ' ' + content
+
+
+def _sac_choices(url, raw, title=None):
+    page = _VenuePage(raw)
+    title = title or page.title
+    days = set(re.findall(r'\d{4}-\d{2}-\d{2}', page.description))
+    times = re.findall(r'\d{1,2}:\d{2}', page.description)
+    if not title or len(days) != 1 or len(times) != 1:
+        return []
+    try:
+        when = datetime.strptime(days.pop() + ' ' + times[0], '%Y-%m-%d %H:%M')
+    except ValueError:
+        return []
+    return [dict(name='예술의전당', title=title, url=url, date=when.strftime('%Y-%m-%d %H:%M'),
+                 offer=prices.sac(raw))]
+
+
+def _lotte_choice(url, title, when, row):
+    choice = dict(name='롯데콘서트홀', title=title, url=url, date=when)
+    if row.get('TimeID') is not None and (row.get('Seats') or row.get('IsSoldOut')):
+        choice['time_id'] = row['TimeID']
+    return choice
+
+
+def source_choices(url, raw):
+    """Build session choices from an already downloaded venue detail page."""
+    parse_offer = prices.venue(url)
+    if not parse_offer:
+        return []
+    if parse_offer is prices.sac:
+        return _sac_choices(url, raw)
+
+    title = re.sub(r'\s*>\s*롯데콘서트홀$', '', _VenuePage(raw).title)
+    if not title:
+        return []
+    offer = parse_offer(raw)
+    try:
+        return [dict(_lotte_choice(url, title, when, row), offer=offer)
+                for when, row in sessions(raw)]
+    except (ValueError, TypeError, KeyError):
+        return []
+
+
 def sac(title, date):
     url = SAC + '/site/main/search/search?sel-category=0&range=all&pagemax=10&query='
     raw = read(url + urllib.parse.quote(title))
@@ -47,16 +108,9 @@ def sac(title, date):
         if path in seen or not similar(title, name):
             continue
         seen.add(path)
-        detail = read(SAC + path)
-        meta = re.search(r'property="og:description" content="([^"]+)"', detail)
-        desc = meta[1] if meta else ''
-        days = set(re.findall(r'\d{4}-\d{2}-\d{2}', desc))
-        times = re.findall(r'\d{2}:\d{2}', desc)
-        if days == {date[:10]} and len(times) == 1:
-            when = date[:10] + ' ' + times[0]
-            if matches(date, when):
-                results.append(dict(name='예술의전당', title=name, date=when, url=SAC + path,
-                                    offer=prices.sac(detail)))
+        for choice in _sac_choices(SAC + path, read(SAC + path), name):
+            if matches(date, choice['date']):
+                results.append(choice)
         if len(seen) >= 3:
             break
     return results
@@ -97,9 +151,7 @@ def lotte(title, date):
         detail = read(url)
         for when, row in sessions(detail):
             if matches(date, when):
-                choice = dict(name='롯데콘서트홀', title=result['Title'], url=url, date=when)
-                if row.get('Seats') or row.get('IsSoldOut'):
-                    choice['time_id'] = row['TimeID']
+                choice = _lotte_choice(url, result['Title'], when, row)
                 if '"TicketPrice"' in detail:
                     try:
                         choice['offer'] = prices.lotte(detail)
@@ -133,3 +185,44 @@ def search(title, date):
             except ERRORS:
                 errors.append(name)
     return found, errors
+
+
+def nol_codes(title):
+    """Use public search links only as hints. Never fetch a search-supplied URL."""
+    seen = set()
+    for suffix in (' 놀티켓', ' NOL 티켓'):
+        query = urllib.parse.quote(title + suffix)
+        try:
+            raw = read('https://search.naver.com/search.naver?query=' + query)
+        except ERRORS:
+            continue
+        links = re.finditer(
+                r"""href=["']https?://(?:nol\.yanolja\.com/ticket/(?:places/\d+/)?products/|"""
+                r"""tickets\.interpark\.com/goods/|ticket\.interpark\.com/Ticket/Goods/GoodsInfo\.asp\?GoodsCode=)"""
+                r"""(\d{8})(?=["'&#?/])""", raw, re.I)
+        # Search cards often list several editions of the same concert series.
+        ranked = {}
+        target = re.sub(r'[\W_]', '', title.casefold())
+        for link in links:
+            card = raw[link.end():link.end()+4096].partition('</a>')[0]
+            label = re.sub(r'[\W_]', '', html.unescape(re.sub('<[^>]+>', '', card)).casefold())
+            code = link[1]
+            ranked[code] = ranked.get(code, False) or target in label
+        exact = [code for code, match in ranked.items() if match]
+        for code in exact or ranked:
+            if code not in seen:
+                seen.add(code)
+                yield code
+                if len(seen) >= 4:
+                    return
+        if ranked:
+            return
+
+
+def same_product(source, title, place):
+    name = re.sub(r'\s+', '', place)
+    if source['name'] not in name or not similar(source['title'], clean(title)):
+        return False
+    # Adjacent concert numbers often have almost identical titles.
+    numbers = lambda text: re.findall(r'(\d+)\s*회', text)
+    return numbers(source['title']) == numbers(title)
