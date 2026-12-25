@@ -27,7 +27,7 @@ import time
 import urllib.parse
 import urllib.request
 from urllib.error import HTTPError
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import re
 import uuid
 from html.parser import HTMLParser
@@ -82,6 +82,9 @@ def read(url):
 
 # All watches and registrations share the same remaining-seats endpoint.
 seat_retry_at = 0.0
+# 공연 수와 관계없이 전체 감시 요청은 이 간격(초)마다 한 번만 보낸다. 등록 조회 뒤에도 적용한다.
+SEAT_GAP = 30
+seat_next_at = 0.0
 
 
 class SeatRateLimit(OSError):
@@ -89,10 +92,11 @@ class SeatRateLimit(OSError):
 
 
 def seat_rows(code, seq):
-    global seat_retry_at
+    global seat_retry_at, seat_next_at
     if time.monotonic() < seat_retry_at:
         raise SeatRateLimit
     url = f"{page('api')}/remaining-seats?goodsCode={code}&playSeq={seq}"
+    seat_next_at = time.monotonic() + SEAT_GAP
     try:
         return json.loads(read(url))["remainSeat"]
     except HTTPError as exc:
@@ -101,7 +105,15 @@ def seat_rows(code, seq):
         delay = (exc.headers or {}).get("Retry-After", "")
         seconds = int(delay) if re.fullmatch("[0-9]{1,9}", delay) else 60
         seat_retry_at = time.monotonic() + max(1, seconds)
+        print(f"{datetime.now():%Y-%m-%d %H:%M:%S} 놀티켓 요청 제한(429) · {code}/{seq} · "
+              f"{max(1, seconds)}초 대기", flush=True)
         raise SeatRateLimit from exc
+
+
+def retry_time():
+    when = datetime.now(timezone(timedelta(hours=9)))
+    when += timedelta(seconds=max(0, seat_retry_at - time.monotonic()))
+    return f"{when:%H:%M} (한국시간)"
 
 
 def fetch(code, seq):
@@ -454,7 +466,10 @@ class Bot:
             extra = f"\n{v['name']} · {v['title']} · {v['date']} · {status}"
             rows.append([{"text": v["name"], "url": v["url"]}, button("연결 해제", "unlink:"+key)])
         rows.append([button("🎼 공연 정보", f"info:{number}:{key}"), back])
-        text = (f"🎭 {label(item)}\n{self.conditions(item)}"
+        limited = ""
+        if time.monotonic() < seat_retry_at:
+            limited = f"\n놀티켓 조회 제한 중 · {retry_time()} 이후 재시도"
+        text = (f"🎭 {label(item)}\n{self.conditions(item)}{limited}"
                 f"\n{st.get('status', '확인 대기')} {counts}\n{url}{extra}")
         return self.reply(text, rows)
 
@@ -635,8 +650,9 @@ class Bot:
 
     def wait_for_seats(self, p, code, title):
         p.update(step="waiting", code=code)
-        return self.reply(f"{title or code}\n놀티켓 잔여석 조회가 일시 제한됐습니다. "
-                          "제한이 풀리면 회차를 자동으로 다시 확인합니다.")
+        return self.reply(f"{title or code}\n놀티켓이 이 서버의 요청을 일시 제한했습니다. "
+                          "공연 매진 여부와 무관합니다.\n"
+                          f"{retry_time()} 이후 회차를 자동으로 다시 확인합니다.")
 
     def resume_registration(self):
         p = self.pending
@@ -939,6 +955,21 @@ class Bot:
 
         return self.reply(done)
 
+    def next_due(self, default):
+        due = min((self.stats.get(k, {}).get("due", 0) for k in self.items), default=default)
+        return max(due, seat_next_at, seat_retry_at) if self.items else due
+
+    def check_next(self, interval, max_interval):
+        """가장 오래 기다린 공연 하나를 조회한다. 요청 간격이나 제한 시간이 남았으면 건너뛴다."""
+        now = time.monotonic()
+        if not self.items or self.next_due(now) > now:
+            return
+        key = min(self.items, key=lambda k: self.stats.get(k, {}).get("due", 0))
+        self.check(key)
+        st = self.stats[key]
+        delay = random.uniform(interval, max_interval)
+        st["due"] = time.monotonic() + delay * 2 ** min(st["fails"], 4)
+
     def check(self, key):
         item = self.items[key]
         st = self.stats.setdefault(key, {})
@@ -993,8 +1024,8 @@ class Bot:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--interval", type=int, default=45, help="최소 확인 간격(초), 기본 45, 최소 20")
-    ap.add_argument("--max-interval", type=int, default=80, help="최대 확인 간격(초), 기본 80")
+    ap.add_argument("--interval", type=int, default=45, help="공연별 최소 확인 간격(초), 기본 45, 최소 20 (전체 요청은 30초에 1회)")
+    ap.add_argument("--max-interval", type=int, default=80, help="공연별 최대 확인 간격(초), 기본 80")
     ap.add_argument("--grades", nargs="*", default=[], help="등급 미설정 공연의 기본 등급 (예: R S), 생략 시 전체")
     ap.add_argument("--min", type=int, default=2, help="첫 실행 시 기존 공연의 최소 증가 수 (기본 2)")
     ap.add_argument("--test", action="store_true", help="텔레그램 테스트 메시지만 보내고 종료")
@@ -1018,15 +1049,8 @@ def main():
     offset = start_offset()
     while True:
         bot.resume_registration()
-        now = time.monotonic()
-        for key in bot.items:
-            if bot.stats.get(key, {}).get("due", 0) <= now:
-                bot.check(key)
-                st = bot.stats[key]
-                delay = random.uniform(interval, max_interval)
-                st["due"] = time.monotonic() + delay * 2 ** min(st["fails"], 4)
-                break
-        due = min((bot.stats.get(k, {}).get("due", 0) for k in bot.items), default=now+25)
+        bot.check_next(interval, max_interval)
+        due = bot.next_due(time.monotonic() + 25)
         if bot.pending and bot.pending["step"] == "waiting":
             due = min(due, seat_retry_at)
         try:
