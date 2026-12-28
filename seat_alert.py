@@ -81,10 +81,16 @@ def read(url):
 
 
 # All watches and registrations share the same remaining-seats endpoint.
+KST = timezone(timedelta(hours=9))
 seat_retry_at = 0.0
-# 공연 수와 관계없이 전체 감시 요청은 이 간격(초)마다 한 번만 보낸다. 등록 조회 뒤에도 적용한다.
-SEAT_GAP = 30
+# 공연 수와 관계없이 전체 감시 요청은 이 간격(초) ± SEAT_JITTER 범위로 보낸다. 등록 조회 뒤에도 적용한다.
+SEAT_GAP = 15
+SEAT_JITTER = 0.2
 seat_next_at = 0.0
+# 공연까지 남은 일수별 우선순위 가중치 (임박할수록 더 자주 조회)
+PRIORITY_TIERS = ((1, 24), (3, 16), (7, 8), (30, 4), (90, 2))
+DEFAULT_WEIGHT = 4
+FAR_WEIGHT = 1
 
 
 class SeatRateLimit(OSError):
@@ -96,7 +102,8 @@ def seat_rows(code, seq):
     if time.monotonic() < seat_retry_at:
         raise SeatRateLimit
     url = f"{page('api')}/remaining-seats?goodsCode={code}&playSeq={seq}"
-    seat_next_at = time.monotonic() + SEAT_GAP
+    gap = SEAT_GAP if not SEAT_JITTER else random.uniform(SEAT_GAP * (1 - SEAT_JITTER), SEAT_GAP * (1 + SEAT_JITTER))
+    seat_next_at = time.monotonic() + gap
     try:
         return json.loads(read(url))["remainSeat"]
     except HTTPError as exc:
@@ -111,9 +118,51 @@ def seat_rows(code, seq):
 
 
 def retry_time():
-    when = datetime.now(timezone(timedelta(hours=9)))
+    when = datetime.now(KST)
     when += timedelta(seconds=max(0, seat_retry_at - time.monotonic()))
     return f"{when:%H:%M} (한국시간)"
+
+
+def show_datetime(item):
+    date = known_date(menu_item(item))
+    if not date:
+        return None
+    fmt = "%Y-%m-%d %H:%M" if len(date) > 10 else "%Y-%m-%d"
+    try:
+        dt = datetime.strptime(date, fmt).replace(tzinfo=KST)
+    except ValueError:
+        return None
+    return dt if len(date) > 10 else dt.replace(hour=23, minute=59)
+
+
+def watch_weight(item, now=None):
+    dt = show_datetime(item)
+    if dt is None:
+        return DEFAULT_WEIGHT
+    now = now or datetime.now(KST)
+    remaining = (dt - now).total_seconds()
+    if remaining <= 0:
+        return FAR_WEIGHT
+    days = remaining / 86400
+    for limit, weight in PRIORITY_TIERS:
+        if days <= limit:
+            return weight
+    return FAR_WEIGHT
+
+
+def format_duration(seconds):
+    total = max(1, round(seconds))
+    if total < 60:
+        return f"{total}초"
+    if total < 3600:
+        minutes, rem = divmod(total, 60)
+        return f"{minutes}분" if rem == 0 else f"{minutes}분 {rem}초"
+    hours, rem = divmod(total, 3600)
+    minutes = round(rem / 60)
+    if minutes == 60:
+        hours += 1
+        minutes = 0
+    return f"{hours}시간" if minutes == 0 else f"{hours}시간 {minutes}분"
 
 
 def fetch(code, seq):
@@ -380,6 +429,7 @@ class Bot:
         self.menu_id = None
         self.menu_rows = []
         self.stats = {}
+        self.vclock = 0.0
         self.confirm = None
         if path.exists():
             self.items = json.loads(path.read_text(encoding="utf8"))
@@ -396,6 +446,18 @@ class Bot:
     def conditions(self, item):
         grades = "·".join(sorted(item.get("grades", self.grades))) or "전체 등급"
         return f"{grades} 중 같은 등급에서 {item['need']}석 이상 증가 시 알림"
+
+    def watch_schedule(self, key, now=None):
+        now = now or datetime.now(KST)
+        weight = watch_weight(self.items[key], now)
+        total = sum(watch_weight(item, now) for item in self.items.values())
+        turns = total / weight
+        rounded = round(turns, 1)
+        turns_text = str(int(rounded)) if rounded.is_integer() else f"{rounded:.1f}"
+        duration = format_duration(turns * SEAT_GAP)
+        if turns == 1:
+            return f"조회 주기 · 1회 {SEAT_GAP}초 · 1번({duration})마다 조회"
+        return f"조회 주기 · 1회 {SEAT_GAP}초 · 약 {turns_text}번({duration})마다 조회"
 
     def reply(self, text, rows=None):
         if self.pending and self.pending["step"] not in ("edit", "venue"):
@@ -469,7 +531,7 @@ class Bot:
         limited = ""
         if time.monotonic() < seat_retry_at:
             limited = f"\n놀티켓 조회 제한 중 · {retry_time()} 이후 재시도"
-        text = (f"🎭 {label(item)}\n{self.conditions(item)}{limited}"
+        text = (f"🎭 {label(item)}\n{self.conditions(item)}\n{self.watch_schedule(key)}{limited}"
                 f"\n{st.get('status', '확인 대기')} {counts}\n{url}{extra}")
         return self.reply(text, rows)
 
@@ -946,6 +1008,7 @@ class Bot:
         if previous != venue:
             st.pop("other", None)
         st["due"] = 0
+        st.pop("pass", None)
         self.pending = None
         done = f"{label(item)} · {venue['name'] if venue else '놀티켓만'} 설정 완료. /관리"
         if offer:
@@ -960,15 +1023,35 @@ class Bot:
         return max(due, seat_next_at, seat_retry_at) if self.items else due
 
     def check_next(self, interval, max_interval):
-        """가장 오래 기다린 공연 하나를 조회한다. 요청 간격이나 제한 시간이 남았으면 건너뛴다."""
+        """우선순위가 가장 높은 조회 가능 공연 하나를 조회한다. 요청 간격이나 제한 시간이 남았으면 건너뛴다."""
         now = time.monotonic()
         if not self.items or self.next_due(now) > now:
             return
-        key = min(self.items, key=lambda k: self.stats.get(k, {}).get("due", 0))
+        eligible = [k for k in self.items if self.stats.get(k, {}).get("due", 0) <= now]
+        if not eligible:
+            return
+        now_kst = datetime.now(KST)
+        weights = {k: watch_weight(self.items[k], now_kst) for k in eligible}
+
+        def priority(k):
+            st = self.stats.get(k, {})
+            dt = show_datetime(self.items[k])
+            return (st.get("pass", self.vclock), -weights[k],
+                    dt is None, dt or datetime.max.replace(tzinfo=KST))
+
+        key = min(eligible, key=priority)
+        current_pass = self.stats.get(key, {}).get("pass", self.vclock)
         self.check(key)
         st = self.stats[key]
-        delay = random.uniform(interval, max_interval)
-        st["due"] = time.monotonic() + delay * 2 ** min(st["fails"], 4)
+        if time.monotonic() < seat_retry_at:
+            return
+        self.vclock = max(self.vclock, current_pass)
+        st["pass"] = self.vclock + 1.0 / weights[key]
+        if st["fails"] > 0:
+            delay = random.uniform(interval, max_interval)
+            st["due"] = time.monotonic() + delay * 2 ** min(st["fails"], 4)
+        else:
+            st["due"] = 0
 
     def check(self, key):
         item = self.items[key]
@@ -1024,8 +1107,8 @@ class Bot:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--interval", type=int, default=45, help="공연별 최소 확인 간격(초), 기본 45, 최소 20 (전체 요청은 30초에 1회)")
-    ap.add_argument("--max-interval", type=int, default=80, help="공연별 최대 확인 간격(초), 기본 80")
+    ap.add_argument("--interval", type=int, default=45, help="연속 실패 백오프 최소 기준(초), 기본 45, 최소 20 (정상 조회는 전체 15초 ±20%%마다 1회)")
+    ap.add_argument("--max-interval", type=int, default=80, help="연속 실패 백오프 최대 기준(초), 기본 80")
     ap.add_argument("--grades", nargs="*", default=[], help="등급 미설정 공연의 기본 등급 (예: R S), 생략 시 전체")
     ap.add_argument("--min", type=int, default=2, help="첫 실행 시 기존 공연의 최소 증가 수 (기본 2)")
     ap.add_argument("--test", action="store_true", help="텔레그램 테스트 메시지만 보내고 종료")
